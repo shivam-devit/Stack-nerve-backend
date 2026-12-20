@@ -345,6 +345,34 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/platform/organizations/{organization_id}/initial-admin/temporary-password:
+    post:
+      tags: [platform]
+      operationId: reissueInitialAdminTemporaryPassword
+      summary: Reissue the temporary password of a never-activated initial Organization Admin
+      description: |
+        Recovery for an organization whose initial Organization Admin never activated (lost or expired
+        temporary password). Allowed only while the organization has no active Organization Admin; once
+        one exists, member credentials are managed only by the organization (`organization_has_active_admin`).
+        The target is the organization's never-activated Organization Admin (`member_not_eligible` if none).
+        The previous temporary password and any open onboarding flow stop working. Audited as
+        `user.temporary_password_reissued` with `reason=initial_admin_not_activated` in the organization's
+        stream. Requires `platform.organization.create`.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: New temporary password (shown once) and the member it belongs to.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InitialAdminCredential" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
   /api/v1/platform/audit/security-events:
     get:
       tags: [platform, audit]
@@ -775,7 +803,8 @@ components:
     Conflict:
       description: |
         State conflict. Codes: `username_taken`, `organization_slug_taken`, `last_organization_admin`,
-        `member_not_eligible`, `grant_exists`, `idempotent_request_already_processed` (with `resource_id`),
+        `member_not_eligible`, `organization_has_active_admin`, `grant_exists`,
+        `idempotent_request_already_processed` (with `resource_id`),
         `idempotency_key_reused` (same key, different request).
       content:
         application/problem+json:
@@ -1041,6 +1070,12 @@ components:
       properties:
         temporary_password: { type: string, description: Shown once. Single use. Only its hash is stored. }
         expires_at: { type: string, format: date-time }
+    InitialAdminCredential:
+      type: object
+      required: [member, credential]
+      properties:
+        member: { $ref: "#/components/schemas/Member" }
+        credential: { $ref: "#/components/schemas/TemporaryCredential" }
     OrganizationCreated:
       type: object
       required: [organization, initial_admin, credential]
@@ -1162,11 +1197,19 @@ components:
       properties:
         id: { type: string, format: uuid }
         organization_id: { type: [string, "null"], format: uuid }
+        organization_slug:
+          type: [string, "null"]
+          description: Display label of `organization_id` (slugs are immutable). Resolved for the whole page in one lookup.
         seq: { type: integer, description: Position in the organization (or platform) stream. }
         occurred_at: { type: string, format: date-time }
         action: { $ref: "#/components/schemas/SecurityAction" }
         outcome: { type: string, enum: [success, failure, denied] }
         actor_user_id: { type: [string, "null"], format: uuid }
+        actor_username:
+          type: [string, "null"]
+          description: |
+            Display label of `actor_user_id` (usernames are immutable). Null when there is no actor, or when the
+            actor is not visible to the reader (an organization reader sees its own members and platform staff).
         target_type: { type: [string, "null"], enum: [user, organization, session, grant, null] }
         target_id: { type: [string, "null"], format: uuid }
         source_ip: { type: [string, "null"] }
@@ -1198,10 +1241,12 @@ components:
       properties:
         id: { type: string, format: uuid }
         organization_id: { type: string, format: uuid }
+        organization_slug: { type: [string, "null"], description: Display label of `organization_id`. }
         project_id: { type: [string, "null"], format: uuid }
         environment_id: { type: [string, "null"], format: uuid }
         connection_id: { type: [string, "null"], format: uuid }
         actor_user_id: { type: string, format: uuid }
+        actor_username: { type: [string, "null"], description: Display label of `actor_user_id`, when visible to the reader. }
         category: { $ref: "#/components/schemas/ActivityCategory" }
         occurred_at: { type: string, format: date-time }
         source_ip: { type: [string, "null"] }

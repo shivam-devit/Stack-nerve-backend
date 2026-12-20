@@ -2133,6 +2133,220 @@ async fn audit_cursor_pagination_is_complete_and_stable() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+// ------------------------------------------------------------------ approved additions (2026-12-20)
+
+#[tokio::test]
+#[ignore = "requires the local PostgreSQL test database (DATABASE_TEST_NAME in .env)"]
+async fn super_admin_reissues_only_a_never_activated_initial_admin_credential() {
+    let env = Env::new().await;
+    let (sa, _) = env.super_admin().await;
+    let admin = unique("adm");
+    let r = env
+        .call_from(
+            env.ip,
+            Method::POST,
+            "/api/v1/platform/organizations",
+            Some(json!({"slug": unique("org"), "name": "Reissue Org", "initial_admin": {"username": admin, "display_name": "Org Admin"}})),
+            Some(&sa),
+            Some(&unique("idem")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let org = uuid(&r.body["organization"]["id"]);
+    let admin_id = uuid(&r.body["initial_admin"]["id"]);
+    let first = r.body["credential"]["temporary_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/api/v1/platform/organizations/{org}/initial-admin/temporary-password");
+
+    // CSRF is required like every other mutation.
+    let mut no_csrf = sa.clone();
+    no_csrf.csrf = "wrong".into();
+    let r = env.call(Method::POST, &path, None, Some(&no_csrf)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Unknown organization -> 404.
+    let r = env
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/platform/organizations/{}/initial-admin/temporary-password",
+                Uuid::now_v7()
+            ),
+            None,
+            Some(&sa),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Reissue: returns the member and a new one-time credential; the first stops working.
+    let r = env.call(Method::POST, &path, None, Some(&sa)).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(uuid(&r.body["member"]["id"]), admin_id);
+    assert_eq!(r.body["member"]["status"], "pending_activation");
+    let second = r.body["credential"]["temporary_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(first, second);
+    let r = env.password_step(env.ip, &admin, &first).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.body["code"], "invalid_credentials");
+
+    // The reissued password activates the account normally.
+    let enrolled = env.onboard(&admin, &second).await;
+    let org_admin = env.login(&admin, &enrolled.secret).await;
+
+    // Once the organization has an active admin, the Super Admin can no longer reissue.
+    let r = env.call(Method::POST, &path, None, Some(&sa)).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.body["code"], "organization_has_active_admin");
+
+    // Organization Admins cannot call the platform endpoint.
+    let r = env.call(Method::POST, &path, None, Some(&org_admin)).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Audited in the organization's stream, without the credential.
+    let (action, reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT action, details->>'reason' FROM audit_security_events \
+         WHERE organization_id = $1 AND action = 'user.temporary_password_reissued'",
+    )
+    .bind(org)
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    assert_eq!(action, "user.temporary_password_reissued");
+    assert_eq!(reason.as_deref(), Some("initial_admin_not_activated"));
+}
+
+#[tokio::test]
+#[ignore = "requires the local PostgreSQL test database (DATABASE_TEST_NAME in .env)"]
+async fn audit_events_carry_actor_username_and_organization_slug() {
+    let env = Env::new().await;
+    let (sa, sa_username) = env.super_admin().await;
+    let slug = unique("org");
+    let admin = unique("adm");
+    let r = env
+        .call_from(
+            env.ip,
+            Method::POST,
+            "/api/v1/platform/organizations",
+            Some(json!({"slug": slug, "name": "Label Org", "initial_admin": {"username": admin, "display_name": "Org Admin"}})),
+            Some(&sa),
+            Some(&unique("idem")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let org = uuid(&r.body["organization"]["id"]);
+    let temporary = r.body["credential"]["temporary_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let enrolled = env.onboard(&admin, &temporary).await;
+    let org_admin = env.login(&admin, &enrolled.secret).await;
+    let (other_org, _, _) = env.organization(&sa).await;
+
+    // Platform audit: every event of this organization carries the slug; actors are named.
+    let r = env
+        .call(
+            Method::GET,
+            &format!("/api/v1/platform/audit/security-events?organization_id={org}&limit=100"),
+            None,
+            Some(&sa),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let items = r.body["items"].as_array().unwrap();
+    assert!(!items.is_empty());
+    for e in items {
+        assert_eq!(e["organization_slug"], slug.as_str());
+        if e["actor_user_id"].is_null() {
+            assert!(e["actor_username"].is_null());
+        } else {
+            assert!(e["actor_username"].is_string(), "{e}");
+        }
+    }
+    let created = items
+        .iter()
+        .find(|e| e["action"] == "organization.created")
+        .unwrap();
+    assert_eq!(created["actor_username"], sa_username.as_str());
+    assert!(
+        items
+            .iter()
+            .any(|e| e["action"] == "auth.login.succeeded" && e["actor_username"] == admin.as_str())
+    );
+
+    // Organization audit: own members and the platform admin who created it are named.
+    let r = env
+        .call(
+            Method::GET,
+            "/api/v1/organization/audit/security-events?limit=100",
+            None,
+            Some(&org_admin),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let items = r.body["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|e| e["organization_slug"] == slug.as_str())
+    );
+    let created = items
+        .iter()
+        .find(|e| e["action"] == "organization.created")
+        .unwrap();
+    assert_eq!(created["actor_username"], sa_username.as_str());
+
+    // The label function itself refuses to name another organization's users or slug
+    // from an organization scope (defence in depth beneath the org-pinned query).
+    let other_admin: Uuid = sqlx::query_scalar(
+        "SELECT id FROM users WHERE organization_id = $1 AND role = 'ORGANIZATION_ADMIN' LIMIT 1",
+    )
+    .bind(other_org)
+    .fetch_one(&env.owner)
+    .await
+    .unwrap();
+    let actor: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+        .bind(&admin)
+        .fetch_one(&env.owner)
+        .await
+        .unwrap();
+    let mut tx = stacknerve::db::begin(
+        &env.state.db,
+        stacknerve::db::DbScope::tenant_read_only(actor, org),
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, label FROM audit_labels($1, $2)")
+        .bind(vec![other_admin, actor])
+        .bind(vec![other_org, org])
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let ids: HashSet<Uuid> = rows.iter().map(|(id, _)| *id).collect();
+    assert!(ids.contains(&actor) && ids.contains(&org));
+    assert!(!ids.contains(&other_admin) && !ids.contains(&other_org));
+
+    // Without an audit scope the function refuses entirely.
+    let mut tx = stacknerve::db::begin(&env.state.db, stacknerve::db::DbScope::anonymous())
+        .await
+        .unwrap();
+    let err = sqlx::query("SELECT * FROM audit_labels($1, $2)")
+        .bind(vec![actor])
+        .bind(Vec::<Uuid>::new())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("42501")
+    );
+}
+
 // ------------------------------------------------------------------ query counts & benchmark
 
 #[derive(Clone, Default)]

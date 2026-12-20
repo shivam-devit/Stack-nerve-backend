@@ -222,7 +222,7 @@ request (`403 ip_not_allowed`). An administrator cannot save an allowlist that e
 
 | Role | Permissions |
 |---|---|
-| PLATFORM_SUPER_ADMIN | `platform.organization.create`, `platform.organization.read`, `platform.audit.read_all`, and nothing inside any organization |
+| PLATFORM_SUPER_ADMIN | `platform.organization.create`, `platform.organization.read`, `platform.audit.read_all`, and nothing inside any organization, except reissuing the temporary password of a never-activated initial Organization Admin while the organization has no active admin (A-27) |
 | ORGANIZATION_ADMIN | `organization.users.read/manage`, `organization.admin.promote`, `organization.permissions.manage`, `connection.read/manage`, `audit.read` (own organization) |
 | DEVELOPER | none by default; capabilities come only from bundles |
 
@@ -363,6 +363,11 @@ transaction with RLS on that organization) and `audit::PlatformAuditScope` (PLAT
 `platform.audit.read_all`; read-only; RLS opens the audit tables only, and nothing else becomes visible).
 Developers have no audit access by default. Keyset pagination on `(occurred_at, id)` with opaque cursors,
 time-range and action/outcome/category filters, indexes per stream and per organization/time, page ≤ 100.
+Each event carries display labels `actor_username` and `organization_slug` (A-26), resolved for the whole page
+in **one** call to the `SECURITY DEFINER` function `audit_labels(user_ids, org_ids)`. Usernames and slugs are
+immutable, so the label is the value at event time. The function returns labels only (never other columns),
+only under an audit scope: the platform scope sees every label; an organization scope sees its own members,
+platform staff and its own slug. Anything else is refused.
 
 **Retention**: not defined; must be configured per decision D-11 (no default is invented).
 
@@ -530,6 +535,8 @@ Tests never require another dotenv file; DB tests read the same `/.env`.
 | A-23 | Per-user IP allowlists; forwarded headers only from trusted proxies |
 | A-24 | Two audit categories (security/admin, database activity), metadata only, append-only, per-organization hash chains, cursor pagination; retention not invented |
 | A-25 | Product API under `/api/v1`, RFC 9457 errors, cursor pagination, idempotency for sensitive mutations (resolves D-13) |
+| A-26 | Audit responses include `actor_username` and `organization_slug` display labels, resolved per page (approved 2026-12-20) |
+| A-27 | Super Admin may reissue the temporary password of a never-activated initial Organization Admin, only while the organization has no active Organization Admin; audited in the organization's stream (approved 2026-12-20) |
 
 ### Implementation decisions taken in Phase 1 (within approved scope; reversible)
 

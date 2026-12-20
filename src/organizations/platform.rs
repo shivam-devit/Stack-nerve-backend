@@ -1,6 +1,8 @@
 //! PLATFORM_SUPER_ADMIN use cases: create organizations (with the initial Organization Admin),
 //! list and inspect organizations, and a strictly read-only view of an organization's users.
-//! The Super Admin cannot change any organization member, grant or credential.
+//! The Super Admin cannot change any organization member, grant or credential, with one
+//! narrow exception: reissuing the temporary password of an organization's initial
+//! Organization Admin while that organization has no active admin (nobody else can).
 
 use std::collections::HashMap;
 
@@ -20,7 +22,9 @@ use crate::audit::{
 use crate::authorization::{Permission, Principal};
 use crate::db::{self, DbScope};
 use crate::error::{ApiError, FieldError};
-use crate::identity::{TEMP_PASSWORD_TTL, normalize_username, validate_display_name};
+use crate::identity::{
+    TEMP_PASSWORD_TTL, UserStatus, consume_open_flows, normalize_username, validate_display_name,
+};
 use crate::security::token;
 use crate::state::AppState;
 
@@ -50,6 +54,12 @@ impl std::fmt::Debug for TemporaryCredential {
 pub struct OrganizationCreated {
     pub organization: Organization,
     pub initial_admin: Member,
+    pub credential: TemporaryCredential,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InitialAdminCredential {
+    pub member: Member,
     pub credential: TemporaryCredential,
 }
 
@@ -367,4 +377,93 @@ pub async fn list_organization_users(
         items.push(member_from_row(row)?);
     }
     Ok(page.finish(items, |m| (m.created_at, m.id)))
+}
+
+/// Recovery for an organization whose initial Organization Admin never activated (lost or
+/// expired temporary password). Allowed only while the organization has **no** active
+/// Organization Admin; otherwise its own admins handle reissues. The target is the
+/// never-activated Organization Admin; the previous temporary password and any open
+/// onboarding flow stop working. Audited in the organization's stream.
+pub async fn reissue_initial_admin_credential(
+    state: &AppState,
+    principal: &Principal,
+    ctx: &RequestContext,
+    organization_id: Uuid,
+) -> Result<InitialAdminCredential, ApiError> {
+    require_platform_permission(principal, Permission::PlatformOrganizationCreate)?;
+    // Hash outside the transaction (Argon2id is slow by design).
+    let (credential, hash) = temporary_credential(state).await?;
+    let now: OffsetDateTime = state.clock.now();
+    let mut tx = db::begin(
+        &state.db,
+        DbScope::platform_registry(principal.user_id, Some(organization_id)),
+    )
+    .await?;
+    // Serializes with member administration in that organization (same row lock).
+    let exists: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(organization_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if exists.is_none() {
+        tx.rollback().await?;
+        return Err(ApiError::NotFound);
+    }
+    let active_admins: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE organization_id = $1 \
+           AND role = 'ORGANIZATION_ADMIN' AND status = 'active'",
+    )
+    .bind(organization_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active_admins > 0 {
+        tx.rollback().await?;
+        return Err(ApiError::conflict(
+            "organization_has_active_admin",
+            "This organization has an active Organization Admin, who manages its members",
+        ));
+    }
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {MEMBER_COLUMNS} FROM users WHERE organization_id = $1 \
+           AND role = 'ORGANIZATION_ADMIN' AND status = 'pending_activation' AND activated_at IS NULL \
+         ORDER BY created_at, id LIMIT 1 FOR UPDATE"
+    )))
+    .bind(organization_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Err(ApiError::conflict(
+            "member_not_eligible",
+            "There is no never-activated Organization Admin to reissue a password for",
+        ));
+    };
+    let member: Member = member_from_row(&row)?;
+    debug_assert_eq!(member.status, UserStatus::PendingActivation);
+    sqlx::query(
+        "UPDATE users SET temp_password_hash = $2, temp_password_expires_at = $3, updated_at = $4 WHERE id = $1",
+    )
+    .bind(member.id)
+    .bind(&hash)
+    .bind(credential.expires_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    consume_open_flows(&mut tx, member.id, now).await?;
+    chain::append(
+        &mut tx,
+        now,
+        NewSecurityEvent::new(
+            SecurityAction::UserTemporaryPasswordReissued,
+            Outcome::Success,
+            Some(organization_id),
+        )
+        .actor(principal.user_id)
+        .target(TargetType::User, member.id)
+        .context(ctx)
+        .details(Details::new().text("reason", "initial_admin_not_activated")),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(InitialAdminCredential { member, credential })
 }

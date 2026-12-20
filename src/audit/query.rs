@@ -1,10 +1,11 @@
 //! Audit listing with keyset pagination on `(occurred_at DESC, id DESC)`.
 
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use data_encoding::BASE64URL_NOPAD;
 use serde::Serialize;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -65,12 +66,16 @@ pub struct Page<T> {
 pub struct SecurityEventView {
     pub id: Uuid,
     pub organization_id: Option<Uuid>,
+    /// Display label: slug of `organization_id` (immutable), resolved per page.
+    pub organization_slug: Option<String>,
     pub seq: i64,
     #[serde(with = "time::serde::rfc3339")]
     pub occurred_at: OffsetDateTime,
     pub action: String,
     pub outcome: String,
     pub actor_user_id: Option<Uuid>,
+    /// Display label: username of `actor_user_id` (immutable), resolved per page.
+    pub actor_username: Option<String>,
     pub target_type: Option<String>,
     pub target_id: Option<Uuid>,
     pub source_ip: Option<IpAddr>,
@@ -82,10 +87,12 @@ pub struct SecurityEventView {
 pub struct ActivityEventView {
     pub id: Uuid,
     pub organization_id: Uuid,
+    pub organization_slug: Option<String>,
     pub project_id: Option<Uuid>,
     pub environment_id: Option<Uuid>,
     pub connection_id: Option<Uuid>,
     pub actor_user_id: Uuid,
+    pub actor_username: Option<String>,
     pub category: String,
     #[serde(with = "time::serde::rfc3339")]
     pub occurred_at: OffsetDateTime,
@@ -118,6 +125,27 @@ fn push_common(qb: &mut QueryBuilder<Postgres>, scope: AuditReadScope, filter: &
             .push_bind(cursor.id)
             .push(")");
     }
+}
+
+/// Username and organization-slug labels for one page of events: a single call regardless
+/// of page size (no per-row lookups). Visibility is decided by `audit_labels` from the
+/// transaction's audit scope; ids the reader may not see simply get no label.
+async fn labels(
+    conn: &mut PgConnection,
+    users: HashSet<Uuid>,
+    organizations: HashSet<Uuid>,
+) -> Result<HashMap<Uuid, String>, sqlx::Error> {
+    if users.is_empty() && organizations.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let users: Vec<Uuid> = users.into_iter().collect();
+    let organizations: Vec<Uuid> = organizations.into_iter().collect();
+    let rows: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, label FROM audit_labels($1, $2)")
+        .bind(&users)
+        .bind(&organizations)
+        .fetch_all(conn)
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 fn page_limit(filter: &EventFilter) -> i64 {
@@ -162,24 +190,36 @@ pub async fn list_security_events(
 
     let mut tx = db::begin(pool, scope.db_scope()).await?;
     let rows = qb.build().fetch_all(&mut *tx).await?;
-    tx.commit().await?;
 
     let mut items: Vec<SecurityEventView> = Vec::with_capacity(rows.len());
     for row in rows {
         items.push(SecurityEventView {
             id: row.try_get("id")?,
             organization_id: row.try_get("organization_id")?,
+            organization_slug: None,
             seq: row.try_get("seq")?,
             occurred_at: row.try_get("occurred_at")?,
             action: row.try_get("action")?,
             outcome: row.try_get("outcome")?,
             actor_user_id: row.try_get("actor_user_id")?,
+            actor_username: None,
             target_type: row.try_get("target_type")?,
             target_id: row.try_get("target_id")?,
             source_ip: row.try_get("source_ip")?,
             request_id: row.try_get("request_id")?,
             details: row.try_get("details")?,
         });
+    }
+    let label: HashMap<Uuid, String> = labels(
+        &mut tx,
+        items.iter().filter_map(|e| e.actor_user_id).collect(),
+        items.iter().filter_map(|e| e.organization_id).collect(),
+    )
+    .await?;
+    tx.commit().await?;
+    for item in &mut items {
+        item.actor_username = item.actor_user_id.and_then(|id| label.get(&id).cloned());
+        item.organization_slug = item.organization_id.and_then(|id| label.get(&id).cloned());
     }
     Ok(finish(items, limit, |e| Cursor {
         occurred_at_micros: micros(e.occurred_at),
@@ -208,7 +248,6 @@ pub async fn list_activity_events(
 
     let mut tx = db::begin(pool, scope.db_scope()).await?;
     let rows = qb.build().fetch_all(&mut *tx).await?;
-    tx.commit().await?;
 
     let mut items: Vec<ActivityEventView> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -223,10 +262,12 @@ pub async fn list_activity_events(
         items.push(ActivityEventView {
             id: row.try_get("id")?,
             organization_id: row.try_get("organization_id")?,
+            organization_slug: None,
             project_id: row.try_get("project_id")?,
             environment_id: row.try_get("environment_id")?,
             connection_id: row.try_get("connection_id")?,
             actor_user_id: row.try_get("actor_user_id")?,
+            actor_username: None,
             category,
             occurred_at: row.try_get("occurred_at")?,
             source_ip: row.try_get("source_ip")?,
@@ -235,6 +276,17 @@ pub async fn list_activity_events(
             affected_rows: row.try_get("affected_rows")?,
             request_id: row.try_get("request_id")?,
         });
+    }
+    let label: HashMap<Uuid, String> = labels(
+        &mut tx,
+        items.iter().map(|e| e.actor_user_id).collect(),
+        items.iter().map(|e| e.organization_id).collect(),
+    )
+    .await?;
+    tx.commit().await?;
+    for item in &mut items {
+        item.actor_username = label.get(&item.actor_user_id).cloned();
+        item.organization_slug = label.get(&item.organization_id).cloned();
     }
     Ok(finish(items, limit, |e| Cursor {
         occurred_at_micros: micros(e.occurred_at),

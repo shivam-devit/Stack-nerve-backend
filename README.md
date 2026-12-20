@@ -219,6 +219,9 @@ $org.credential                                     # give these to the Organiza
 Invoke-RestMethod "$base/platform/organizations" -WebSession $api
 Invoke-RestMethod "$base/platform/organizations/$($org.organization.id)/users" -WebSession $api   # read-only
 Invoke-RestMethod "$base/platform/audit/security-events?limit=20" -WebSession $api              # all organizations
+# Recovery: the initial Organization Admin never activated (lost/expired temporary password) and the
+# organization has no active admin. Returns a new one-time temporary password; the old one stops working.
+Send-Json Post "/platform/organizations/$($org.organization.id)/initial-admin/temporary-password" @{} $csrf
 
 # Organization Admin (after signing in as pci.admin): developers, bundles, IP allowlist, own audit
 $idem = @{ "X-CSRF-Token" = $session.csrf_token; "Idempotency-Key" = [guid]::NewGuid().ToString() }
@@ -340,7 +343,7 @@ go to stdout.
 | `stacknerve-migrate` fails with `permission denied` or `lock timeout` | wrong role in `DATABASE_MIGRATOR_USER`, or another session holds locks | use `sn_migrator`; find blockers via `pg_stat_activity` as superuser |
 | `/health/ready` returns 503 | database unreachable/auth failure/timeout | look for the `readiness check failed` WARN line; its `kind=` field names the cause |
 | `invalid configuration: - SECRETS_ENCRYPTION_KEY ...` | key missing or not the base64 of exactly 32 bytes | generate one (section 3) and put it in `.env` |
-| sign-in always returns `401 invalid_credentials` | wrong username/password, temporary password used or expired, account not active, or source IP outside the user's allowlist (deliberately not distinguished) | Organization Admin: `POST /organization/members/{id}/temporary-password` (never-activated users) or check status/allowlist; Super Admin before activation: `stacknerve-admin bootstrap-super-admin --reissue` |
+| sign-in always returns `401 invalid_credentials` | wrong username/password, temporary password used or expired, account not active, or source IP outside the user's allowlist (deliberately not distinguished) | Organization Admin: `POST /organization/members/{id}/temporary-password` (never-activated users) or check status/allowlist; Super Admin before activation: `stacknerve-admin bootstrap-super-admin --reissue`; initial Organization Admin never activated: Super Admin `POST /platform/organizations/{id}/initial-admin/temporary-password` |
 | authenticator code rejected | phone clock off by more than 30 s, or the code was already used (each 30 s code is accepted once) | sync the phone's time; wait for the next code |
 | `429 too_many_attempts` | 10 failed sign-ins for the username or 100 for the address in 15 minutes | wait for `Retry-After` seconds |
 | `403 csrf_failed` on POST/PUT/DELETE | missing `X-CSRF-Token` header | send the `csrf_token` returned by `/auth/login/totp` |

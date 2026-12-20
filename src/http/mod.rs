@@ -66,6 +66,10 @@ fn api_v1() -> Router<AppState> {
             get(admin::list_organization_users),
         )
         .route(
+            "/platform/organizations/{organization_id}/initial-admin/temporary-password",
+            post(admin::reissue_initial_admin_credential),
+        )
+        .route(
             "/platform/audit/security-events",
             get(admin::platform_security_events),
         )

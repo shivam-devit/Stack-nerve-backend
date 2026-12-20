@@ -22,7 +22,8 @@ use crate::identity::UserStatus;
 use crate::organizations::access::{self, Grant, IpAllowlist, RequestedScope};
 use crate::organizations::members::{self, InitialAccess, MemberCreated, NewMember};
 use crate::organizations::platform::{
-    self, NewOrganization, OrganizationCreated, OrganizationSummary, TemporaryCredential,
+    self, InitialAdminCredential, NewOrganization, OrganizationCreated, OrganizationSummary,
+    TemporaryCredential,
 };
 use crate::organizations::{IdempotencyKey, Member, Organization, Page, PageRequest};
 use crate::state::AppState;
@@ -97,6 +98,18 @@ pub async fn list_organization_users(
 ) -> Result<Json<Page<Member>>, ApiError> {
     let page: PageRequest = PageRequest::parse(q.cursor.as_deref(), q.limit)?;
     platform::list_organization_users(&state, &auth.session.principal, id, page)
+        .await
+        .map(Json)
+}
+
+/// Super Admin recovery: new temporary password for a never-activated initial
+/// Organization Admin while the organization has no active admin.
+pub async fn reissue_initial_admin_credential(
+    State(state): State<AppState>,
+    auth: Auth,
+    P(id): P<Uuid>,
+) -> Result<Json<InitialAdminCredential>, ApiError> {
+    platform::reissue_initial_admin_credential(&state, &auth.session.principal, &auth.ctx, id)
         .await
         .map(Json)
 }
