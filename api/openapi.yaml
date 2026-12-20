@@ -1,0 +1,121 @@
+openapi: 3.1.0
+info:
+  title: StackNerve API
+  version: 0.1.0
+  description: |
+    Canonical API contract for the StackNerve backend.
+    Phase 1 defines operational health endpoints only. Product endpoints are added in later,
+    approved phases. Errors use RFC 9457 problem details (`application/problem+json`).
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development
+tags:
+  - name: health
+    description: Process liveness and readiness probes.
+paths:
+  /health/live:
+    get:
+      tags: [health]
+      operationId: getLiveness
+      summary: Liveness probe
+      description: Reports that the process is running and serving HTTP. Never checks the database.
+      security: []
+      responses:
+        "200":
+          description: Process is alive.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LivenessResponse"
+              example:
+                status: ok
+  /health/ready:
+    get:
+      tags: [health]
+      operationId: getReadiness
+      summary: Readiness probe
+      description: |
+        Verifies the platform database is reachable with a bounded check
+        (pool acquire timeout + statement timeout). Returns 503 when it is not.
+        Failure details are logged server-side and never returned.
+      security: []
+      responses:
+        "200":
+          description: Ready to serve traffic.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
+              example:
+                status: ready
+                checks:
+                  database: up
+        "503":
+          description: Not ready; a dependency is unavailable.
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
+              example:
+                status: not_ready
+                checks:
+                  database: down
+components:
+  headers:
+    NoStore:
+      description: Health responses must not be cached.
+      schema:
+        type: string
+        const: no-store
+  schemas:
+    LivenessResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: ok
+    ReadinessResponse:
+      type: object
+      additionalProperties: false
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        checks:
+          type: object
+          additionalProperties: false
+          required: [database]
+          properties:
+            database:
+              type: string
+              enum: [up, down]
+    Problem:
+      description: RFC 9457 problem details. Returned for errors (e.g. unknown routes, internal errors).
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          example: about:blank
+        title:
+          type: string
+          example: Resource not found
+        status:
+          type: integer
+          example: 404
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          example: not_found

@@ -1,0 +1,15 @@
+# Build output
+/target/
+
+# The single backend environment file. Contains secrets: never commit.
+/.env
+
+# Local log captures (normally written to $env:TEMP, outside the repository)
+*.log
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

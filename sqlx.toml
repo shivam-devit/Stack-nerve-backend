@@ -1,0 +1,9 @@
+# Read at compile time by `sqlx::migrate!()` (sqlx `sqlx-toml` feature).
+#
+# The migration history table lives in its own schema, owned by the migration role and
+# not granted to the runtime role, so the API cannot read or tamper with migration state.
+# The schema is created by db/bootstrap/local-bootstrap.sql.
+#
+# WARNING: changing table-name on an existing database makes sqlx forget applied migrations.
+[migrate]
+table-name = "stacknerve_migrations._sqlx_migrations"

@@ -1,0 +1,47 @@
+[package]
+name = "stacknerve"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "StackNerve backend: multi-organization database management platform (modular monolith)."
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "stacknerve-api"
+path = "src/bin/stacknerve-api.rs"
+
+[[bin]]
+name = "stacknerve-migrate"
+path = "src/bin/stacknerve-migrate.rs"
+
+[dependencies]
+axum = "0.8.9"
+dotenvy = "0.15.7"
+secrecy = "0.10.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros", "sqlx-toml"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
+tower-http = { version = "0.7.1", features = ["timeout", "catch-panic", "limit"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "ansi"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["io-util"] }
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+todo = "deny"
