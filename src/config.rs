@@ -13,8 +13,12 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use secrecy::SecretString;
 use tracing_subscriber::EnvFilter;
+
+use crate::net::parse_network;
+use crate::security::secret_box::SecretBox;
 
 const DEFAULT_APP_HOST: &str = "127.0.0.1";
 const DEFAULT_APP_PORT: u16 = 8080;
@@ -131,6 +135,19 @@ pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub log: LogConfig,
+    /// Present for the API profile only.
+    pub security: Option<SecurityConfig>,
+}
+
+/// Authentication and secret-handling settings (API profile).
+#[derive(Debug)]
+pub struct SecurityConfig {
+    /// Base64 256-bit key encrypting TOTP secrets at rest (`SECRETS_ENCRYPTION_KEY`).
+    pub encryption_key: SecretString,
+    /// Proxies whose `X-Forwarded-For` is trusted (`TRUSTED_PROXIES`, comma-separated CIDRs).
+    pub trusted_proxies: Vec<IpNet>,
+    /// `Secure` cookies (and the `__Host-` prefix) everywhere except APP_ENV=local.
+    pub cookie_secure: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -234,6 +251,10 @@ impl Config {
             STATEMENT_TIMEOUT_MS_RANGE,
         );
         let log_filter: Option<String> = reader.log_filter("LOG_LEVEL");
+        let security: Option<(SecretString, Vec<IpNet>)> = match profile {
+            ConfigProfile::Api => reader.security(),
+            ConfigProfile::Migrator => None,
+        };
 
         // Cross-field rules.
         if let (Some(env), Some(mode)) = (environment, ssl_mode)
@@ -301,6 +322,11 @@ impl Config {
                     statement_timeout: Duration::from_millis(statement_timeout_ms),
                 },
                 log: LogConfig { filter },
+                security: security.map(|(encryption_key, trusted_proxies)| SecurityConfig {
+                    encryption_key,
+                    trusted_proxies,
+                    cookie_secure: environment != AppEnvironment::Local,
+                }),
             }),
             _ => Err(ConfigError { problems }),
         }
@@ -396,6 +422,32 @@ where
         Some(value)
     }
 
+    fn security(&mut self) -> Option<(SecretString, Vec<IpNet>)> {
+        let key: SecretString = SecretString::from(self.required("SECRETS_ENCRYPTION_KEY")?);
+        if SecretBox::from_base64(&key).is_err() {
+            self.problem(
+                "SECRETS_ENCRYPTION_KEY must be the base64 encoding of exactly 32 random bytes"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let mut proxies: Vec<IpNet> = Vec::new();
+        if let Some(raw) = self.optional("TRUSTED_PROXIES") {
+            for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                match parse_network(entry) {
+                    Some(net) => proxies.push(net),
+                    None => {
+                        self.problem(format!(
+                            "TRUSTED_PROXIES entry {entry:?} is not an IP address or CIDR"
+                        ));
+                        return None;
+                    }
+                }
+            }
+        }
+        Some((key, proxies))
+    }
+
     fn log_filter(&mut self, key: &str) -> Option<String> {
         let filter: String = self
             .optional(key)
@@ -425,6 +477,10 @@ mod tests {
             ("DATABASE_APP_PASSWORD", "app-secret"),
             ("DATABASE_MIGRATOR_USER", "sn_migrator"),
             ("DATABASE_MIGRATOR_PASSWORD", "migrator-secret"),
+            (
+                "SECRETS_ENCRYPTION_KEY",
+                "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ),
         ])
     }
 
@@ -535,6 +591,31 @@ mod tests {
         let debug: String = format!("{config:?}");
         assert!(!debug.contains("app-secret"));
         assert!(!debug.contains("migrator-secret"));
+    }
+
+    #[test]
+    fn api_requires_valid_encryption_key_and_parses_trusted_proxies() {
+        let config = load(ConfigProfile::Api, &base()).unwrap();
+        let security = config.security.unwrap();
+        assert!(!security.cookie_secure, "local uses non-Secure cookies");
+        assert!(security.trusted_proxies.is_empty());
+
+        let mut vars = base();
+        vars.insert("TRUSTED_PROXIES", "10.0.0.0/8, 127.0.0.1");
+        let security = load(ConfigProfile::Api, &vars).unwrap().security.unwrap();
+        assert_eq!(security.trusted_proxies.len(), 2);
+
+        vars.insert("TRUSTED_PROXIES", "10.0.0.0/8,nope");
+        assert!(load(ConfigProfile::Api, &vars).is_err());
+
+        let mut vars = base();
+        vars.insert("SECRETS_ENCRYPTION_KEY", "c2hvcnQ=");
+        let error = load(ConfigProfile::Api, &vars).unwrap_err();
+        assert!(!error.to_string().contains("c2hvcnQ="));
+        vars.remove("SECRETS_ENCRYPTION_KEY");
+        assert!(load(ConfigProfile::Api, &vars).is_err());
+        let migrator = load(ConfigProfile::Migrator, &vars).unwrap();
+        assert!(migrator.security.is_none());
     }
 
     #[test]

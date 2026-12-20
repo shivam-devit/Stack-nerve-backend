@@ -1,4 +1,4 @@
-//! StackNerve backend — Phase 1 foundation.
+//! StackNerve backend: Phase 1 foundation and Phase 2 identity, organizations, RBAC and audit.
 //!
 //! Module layout (see `docs/backend-architecture.md`):
 //! - [`config`]: typed, validated configuration from the environment / `.env`.
@@ -10,10 +10,17 @@
 //! - [`app`]: bootstrap wiring for the binaries.
 
 pub mod app;
+pub mod audit;
+pub mod authorization;
+pub mod clock;
 pub mod config;
 pub mod db;
 pub mod error;
 pub mod http;
+pub mod identity;
+pub mod net;
+pub mod organizations;
+pub mod security;
 pub mod shutdown;
 pub mod state;
 pub mod telemetry;

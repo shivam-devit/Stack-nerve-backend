@@ -2,9 +2,10 @@
 
 Rust modular-monolith backend for StackNerve, a multi-organization database management platform.
 
-**Current state: Phase 1 foundation.** Configuration, platform-database connectivity, explicit migrations,
-an Axum server with `GET /health/live` and `GET /health/ready`, and local diagnostic logging.
-No product features (auth, RBAC, connections, SQL workbench) are implemented yet.
+**Current state: Phase 2.** Phase 1 foundation (configuration, platform database, explicit migrations, health
+endpoints, diagnostic logging) plus identity (username + password + TOTP, temporary-password onboarding,
+server-side sessions), organization administration, fixed RBAC and tamper-evident audit.
+Customer database connections, schema explorer, SQL workbench and AI features are not implemented yet.
 
 * Architecture and decision register: [`docs/backend-architecture.md`](docs/backend-architecture.md)
 * API contract: [`api/openapi.yaml`](api/openapi.yaml)
@@ -106,6 +107,9 @@ reported at once; each binary loads only the database password it needs.
 | `DATABASE_ACQUIRE_TIMEOUT_MS` | no | `3000` | 100–60000 |
 | `DATABASE_STATEMENT_TIMEOUT_MS` | no | `5000` | 100–300000 (API sessions only) |
 | `LOG_LEVEL` | no | `info` | tracing filter, e.g. `info,sqlx=warn` or `debug` |
+| `SECRETS_ENCRYPTION_KEY` | yes for API | | base64 of 32 random bytes; encrypts TOTP secrets. Changing it makes enrolled authenticators unusable |
+| `TRUSTED_PROXIES` | no | empty | comma-separated IPs/CIDRs whose `X-Forwarded-For` is trusted; leave empty locally |
+| `DATABASE_TEST_NAME` | for Phase 2 tests | | separate local database used only by `tests/phase2.rs` |
 
 Local example (fill in the two passwords yourself):
 
@@ -125,6 +129,15 @@ DATABASE_POOL_MAX_CONNECTIONS=10
 DATABASE_ACQUIRE_TIMEOUT_MS=3000
 DATABASE_STATEMENT_TIMEOUT_MS=5000
 LOG_LEVEL=info,sqlx=warn
+SECRETS_ENCRYPTION_KEY=
+TRUSTED_PROXIES=
+DATABASE_TEST_NAME=stack_nerve_test
+```
+
+Generate `SECRETS_ENCRYPTION_KEY` once (prints a new random key; paste it into `.env`, never commit it):
+
+```powershell
+$k = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($k); [Convert]::ToBase64String($k)
 ```
 
 ---
@@ -133,7 +146,7 @@ LOG_LEVEL=info,sqlx=warn
 
 ```powershell
 cargo fetch                                   # download dependencies (Cargo.lock is committed)
-cargo build                                   # debug build of library + both binaries
+cargo build                                   # debug build of library + binaries (api, migrate, admin)
 cargo run --bin stacknerve-migrate            # apply migrations explicitly (never automatic)
 cargo run --bin stacknerve-api                # start the API on APP_HOST:APP_PORT; stop with Ctrl+C
 ```
@@ -142,16 +155,121 @@ The API starts even if the database is unavailable: `/health/live` stays 200 and
 the database becomes reachable. On Ctrl+C the server stops accepting connections, drains in-flight requests
 (max 30 s per request), closes the database pool and logs `shutdown complete`.
 
-## 5. Quality checks
+## 5. Phase 2: first Super Admin, sign-in, administration and audit
+
+### 5.1 Bootstrap the Platform Super Admin (once per database)
+
+There is no registration endpoint. Run the operator command (it uses the migration role from `.env`):
+
+```powershell
+cargo run --bin stacknerve-admin -- bootstrap-super-admin --username platform.admin --display-name "Platform Admin"
+```
+
+It prints the username and a **temporary password once** (single use, valid 24 hours) and refuses to run a
+second time. If the temporary password is lost or expires before activation:
+
+```powershell
+cargo run --bin stacknerve-admin -- bootstrap-super-admin --reissue
+```
+
+### 5.2 Activate an account and sign in (PowerShell, API running)
+
+The same flow activates every account: the Super Admin and every user an administrator creates
+(each gets a one-time temporary password). `$api` keeps cookies between calls.
+
+```powershell
+$base = "http://127.0.0.1:8080/api/v1"
+$api  = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+function Send-Json($Method, $Path, $Body, $Headers = @{}) {
+  Invoke-RestMethod -Method $Method -Uri "$base$Path" -WebSession $api -Headers $Headers `
+    -ContentType "application/json" -Body ($Body | ConvertTo-Json -Compress -Depth 5)
+}
+
+# 1. Temporary password -> enrollment flow
+$step = Send-Json Post "/auth/login" @{ username = "platform.admin"; password = Read-Host "Temporary password" }
+$flow = $step.flow_token                      # $step.next_step is "totp_enrollment"
+
+# 2. Authenticator setup: open the QR code (or type $enroll.secret into Google Authenticator)
+$enroll = Send-Json Post "/auth/enrollment/totp" @{ flow_token = $flow }
+[IO.File]::WriteAllText("$env:TEMP\stacknerve-totp.svg", $enroll.qr_svg); Start-Process "$env:TEMP\stacknerve-totp.svg"
+$enroll.recovery_codes                        # store these 10 one-time codes offline now; shown only once
+
+# 3. Confirm the code from the app, then choose the permanent password (12-128 characters)
+Send-Json Post "/auth/enrollment/totp/verify" @{ flow_token = $flow; code = Read-Host "Authenticator code" }
+$pw = Read-Host "New password"
+Send-Json Post "/auth/enrollment/password" @{ flow_token = $flow; new_password = $pw; confirm_password = (Read-Host "Confirm password") }
+Remove-Item "$env:TEMP\stacknerve-totp.svg"
+
+# 4. Normal sign-in: password, then a NEW authenticator code (each code is accepted once)
+$step = Send-Json Post "/auth/login" @{ username = "platform.admin"; password = $pw }
+$session = Send-Json Post "/auth/login/totp" @{ flow_token = $step.flow_token; code = Read-Host "Authenticator code" }
+$csrf = @{ "X-CSRF-Token" = $session.csrf_token }     # required on every POST/PUT/DELETE
+$session.session | Select-Object expires_at, idle_expires_at, permissions
+```
+
+A recovery code can replace the authenticator code in step 4: `@{ flow_token = ...; recovery_code = "XXXXX-XXXXX" }`.
+
+### 5.3 Administration examples
+
+```powershell
+# Super Admin: create an organization and its first Organization Admin (temporary password shown once)
+$idem = @{ "X-CSRF-Token" = $session.csrf_token; "Idempotency-Key" = [guid]::NewGuid().ToString() }
+$org = Send-Json Post "/platform/organizations" @{ slug = "pci"; name = "PCI"; initial_admin = @{ username = "pci.admin"; display_name = "PCI Admin" } } $idem
+$org.credential                                     # give these to the Organization Admin out of band
+Invoke-RestMethod "$base/platform/organizations" -WebSession $api
+Invoke-RestMethod "$base/platform/organizations/$($org.organization.id)/users" -WebSession $api   # read-only
+Invoke-RestMethod "$base/platform/audit/security-events?limit=20" -WebSession $api              # all organizations
+
+# Organization Admin (after signing in as pci.admin): developers, bundles, IP allowlist, own audit
+$idem = @{ "X-CSRF-Token" = $session.csrf_token; "Idempotency-Key" = [guid]::NewGuid().ToString() }
+$dev = Send-Json Post "/organization/members" @{ username = "dev.one"; display_name = "Developer One"; role = "DEVELOPER"; initial_access = "enabled" } $idem
+$idem["Idempotency-Key"] = [guid]::NewGuid().ToString()
+Send-Json Post "/organization/members/$($dev.member.id)/grants" @{ bundle = "DATABASE_READ"; scope = @{ type = "organization" } } $idem
+Send-Json Put  "/organization/members/$($dev.member.id)/ip-allowlist" @{ entries = @("127.0.0.1/32") } $csrf
+Invoke-RestMethod "$base/organization/audit/security-events?limit=20" -WebSession $api
+
+# Sign out (revokes the session immediately)
+Invoke-RestMethod -Method Post "$base/auth/logout" -WebSession $api -Headers $csrf
+```
+
+`Invoke-RestMethod` throws on 4xx/5xx; the RFC 9457 body is in `$_.ErrorDetails.Message`.
+All endpoints, request and response schemas: [`api/openapi.yaml`](api/openapi.yaml).
+
+### 5.4 Audit integrity (operator commands, migration role)
+
+```powershell
+cargo run --bin stacknerve-admin -- audit-verify          # recompute every hash chain and checkpoint; exit 1 if broken
+cargo run --bin stacknerve-admin -- audit-checkpoint      # fold settled database-activity events into chained checkpoints
+```
+
+---
+
+## 6. Quality checks
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test                                                    # unit + HTTP tests, no database needed
-cargo test --test database -- --ignored --test-threads=1      # PostgreSQL tests; needs .env + migrated DB
+cargo test --test database -- --ignored --test-threads=1      # Phase 1 PostgreSQL tests (development database)
+cargo test --test phase2 -- --ignored --test-threads=1        # Phase 2 tests (test database, see below)
+cargo test --test phase2 -- --ignored --nocapture audit_write_benchmark   # prints audit throughput
 ```
 
-## 6. Verify the running server
+The Phase 2 tests create organizations and users, so they use a separate database `DATABASE_TEST_NAME`
+(migrated automatically by the tests). Create it once with the same bootstrap script, as `postgres`:
+
+```powershell
+& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h localhost -p 5432 -U postgres -d postgres -v db_name=stack_nerve_test -f db\bootstrap\local-bootstrap.sql
+```
+
+To run any binary against another database for one terminal session, override the variable
+(process variables take precedence over `.env`):
+
+```powershell
+$env:DATABASE_NAME = "stack_nerve_test"; cargo run --bin stacknerve-migrate; Remove-Item Env:DATABASE_NAME
+```
+
+## 7. Verify the running server
 
 In a second terminal while the API runs (`curl.exe` ships with Windows; `-i` shows status and headers):
 
@@ -172,10 +290,11 @@ Invoke-RestMethod http://127.0.0.1:8080/health/ready
 
 ---
 
-## 7. Local logs
+## 8. Local logs
 
 Logs go to the terminal (stdout), one line per event: timestamp, level, module, message, `key=value` fields.
-Passwords, request/response bodies and query parameters are never logged. Change verbosity with `LOG_LEVEL` in `.env`.
+Passwords, temporary passwords, TOTP secrets and codes, recovery codes, session/CSRF/flow tokens,
+request/response bodies and query parameters are never logged. Security events go to the audit tables, not to the log. Change verbosity with `LOG_LEVEL` in `.env`.
 
 ```powershell
 # Run and capture to a temporary file outside the repository (still printed to the terminal)
@@ -203,7 +322,7 @@ go to stdout.
 
 ---
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
@@ -220,3 +339,12 @@ go to stdout.
 | `stacknerve-migrate` fails with `expected search_path ... "stacknerve"` | bootstrap not applied to this database | run the bootstrap script, then migrate again |
 | `stacknerve-migrate` fails with `permission denied` or `lock timeout` | wrong role in `DATABASE_MIGRATOR_USER`, or another session holds locks | use `sn_migrator`; find blockers via `pg_stat_activity` as superuser |
 | `/health/ready` returns 503 | database unreachable/auth failure/timeout | look for the `readiness check failed` WARN line; its `kind=` field names the cause |
+| `invalid configuration: - SECRETS_ENCRYPTION_KEY ...` | key missing or not the base64 of exactly 32 bytes | generate one (section 3) and put it in `.env` |
+| sign-in always returns `401 invalid_credentials` | wrong username/password, temporary password used or expired, account not active, or source IP outside the user's allowlist (deliberately not distinguished) | Organization Admin: `POST /organization/members/{id}/temporary-password` (never-activated users) or check status/allowlist; Super Admin before activation: `stacknerve-admin bootstrap-super-admin --reissue` |
+| authenticator code rejected | phone clock off by more than 30 s, or the code was already used (each 30 s code is accepted once) | sync the phone's time; wait for the next code |
+| `429 too_many_attempts` | 10 failed sign-ins for the username or 100 for the address in 15 minutes | wait for `Retry-After` seconds |
+| `403 csrf_failed` on POST/PUT/DELETE | missing `X-CSRF-Token` header | send the `csrf_token` returned by `/auth/login/totp` |
+| `428 idempotency_key_required` | creation request without `Idempotency-Key` | send a new unique key (8–128 characters) per creation |
+| `stacknerve-admin` says `already been bootstrapped` | the Super Admin already exists (one-time command) | sign in; use `--reissue` only while the Super Admin was never activated |
+| `audit-verify` reports `BROKEN` and exits 1 | audit rows were altered outside the application | treat as a security incident; the message names the stream and sequence number |
+| Phase 2 tests fail with `database_missing` | test database not created | create `stack_nerve_test` (section 6) |

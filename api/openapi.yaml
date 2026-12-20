@@ -1,121 +1,1217 @@
 openapi: 3.1.0
 info:
   title: StackNerve API
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Canonical API contract for the StackNerve backend.
-    Phase 1 defines operational health endpoints only. Product endpoints are added in later,
-    approved phases. Errors use RFC 9457 problem details (`application/problem+json`).
+
+    * Phase 1: health probes.
+    * Phase 2: authentication (username + password + TOTP), onboarding, sessions,
+      organization administration, fixed-permission RBAC and audit listing.
+
+    Conventions:
+    * Product endpoints live under `/api/v1`. Health probes are unversioned.
+    * Errors use RFC 9457 problem details (`application/problem+json`) with a stable `code`.
+    * Authenticated requests carry the HttpOnly session cookie. Every unsafe method
+      (POST, PUT, DELETE) on a session-authenticated endpoint also requires the
+      `X-CSRF-Token` header returned at login.
+    * Lists use keyset (cursor) pagination: pass `next_cursor` back as `cursor`.
+    * Sensitive creations require an `Idempotency-Key` header. Re-sending a completed key
+      returns `409` with `code: idempotent_request_already_processed` and the created
+      `resource_id`; one-time secrets (temporary passwords) are never replayed.
 servers:
   - url: http://127.0.0.1:8080
     description: Local development
 tags:
   - name: health
-    description: Process liveness and readiness probes.
+  - name: auth
+    description: Login, TOTP, onboarding and sessions.
+  - name: platform
+    description: PLATFORM_SUPER_ADMIN only. Organization registry and read-only views.
+  - name: organization
+    description: The caller's own organization (organization derived from the session).
+  - name: audit
+security:
+  - sessionCookie: []
 paths:
   /health/live:
     get:
       tags: [health]
       operationId: getLiveness
       summary: Liveness probe
-      description: Reports that the process is running and serving HTTP. Never checks the database.
       security: []
       responses:
         "200":
           description: Process is alive.
           headers:
-            Cache-Control:
-              $ref: "#/components/headers/NoStore"
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/LivenessResponse"
-              example:
-                status: ok
+              schema: { $ref: "#/components/schemas/LivenessResponse" }
   /health/ready:
     get:
       tags: [health]
       operationId: getReadiness
-      summary: Readiness probe
-      description: |
-        Verifies the platform database is reachable with a bounded check
-        (pool acquire timeout + statement timeout). Returns 503 when it is not.
-        Failure details are logged server-side and never returned.
+      summary: Readiness probe (bounded platform database check)
       security: []
       responses:
         "200":
-          description: Ready to serve traffic.
+          description: Ready.
           headers:
-            Cache-Control:
-              $ref: "#/components/headers/NoStore"
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
           content:
             application/json:
-              schema:
-                $ref: "#/components/schemas/ReadinessResponse"
-              example:
-                status: ready
-                checks:
-                  database: up
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
         "503":
-          description: Not ready; a dependency is unavailable.
+          description: Not ready.
           headers:
-            Cache-Control:
-              $ref: "#/components/headers/NoStore"
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
+
+  # ---------------------------------------------------------------- auth
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Step 1 - username and password (permanent or temporary)
+      description: |
+        Verifies the password. Never creates a session. Returns a short-lived flow token for
+        the next step: `totp` (normal login) or `totp_enrollment` (first activation with a
+        temporary password, or re-enrollment after an administrator TOTP reset).
+        A temporary password is consumed on first successful use.
+        All credential failures return the same generic `401 invalid_credentials`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Password accepted; continue with the indicated step.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FlowStepResponse" }
+        "401": { $ref: "#/components/responses/InvalidCredentials" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+  /api/v1/auth/login/totp:
+    post:
+      tags: [auth]
+      operationId: loginTotp
+      summary: Step 2 - TOTP code or one-time recovery code; issues the session
+      description: |
+        Accepts exactly one of `code` (RFC 6238, 6 digits) or `recovery_code`. A TOTP time
+        step can be used only once (replay protection). On success sets the HttpOnly session
+        cookie and returns the CSRF token. Creating a fourth concurrent session revokes the
+        oldest active one.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginTotpRequest" }
+      responses:
+        "200":
+          description: Authenticated.
+          headers:
+            Set-Cookie:
+              description: "`sn_session` (HttpOnly, SameSite=Strict, Path=/) and `sn_csrf` (SameSite=Strict). `Secure` (and the `__Host-` prefix) outside APP_ENV=local."
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginResult" }
+        "401": { $ref: "#/components/responses/InvalidCredentials" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+  /api/v1/auth/enrollment/totp:
+    post:
+      tags: [auth]
+      operationId: startTotpEnrollment
+      summary: Generate a TOTP secret, QR code and recovery codes (shown once)
+      description: Calling again within the same flow replaces the previous secret and codes.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FlowTokenRequest" }
+      responses:
+        "200":
+          description: Enrollment material. Display once; it is never returned again.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TotpEnrollment" }
+        "401": { $ref: "#/components/responses/InvalidCredentials" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/auth/enrollment/totp/verify:
+    post:
+      tags: [auth]
+      operationId: verifyTotpEnrollment
+      summary: Verify the authenticator code
+      description: |
+        For onboarding the next step is `set_password`. For re-enrollment after an
+        administrator TOTP reset the new factor is activated immediately and the next step is `login`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VerifyTotpRequest" }
+      responses:
+        "200":
+          description: Code accepted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NextStepResponse" }
+        "401": { $ref: "#/components/responses/InvalidCredentials" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/TooManyAttempts" }
+  /api/v1/auth/enrollment/password:
+    post:
+      tags: [auth]
+      operationId: setPermanentPassword
+      summary: Set the permanent password and activate the account
+      description: Requires a verified TOTP enrollment in the same onboarding flow. Next step is a normal `login`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetPasswordRequest" }
+      responses:
+        "200":
+          description: Account activated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NextStepResponse" }
+        "401": { $ref: "#/components/responses/InvalidCredentials" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/auth/session:
+    get:
+      tags: [auth]
+      operationId: getCurrentSession
+      summary: Current principal, effective organization-level permissions and authoritative expiry
+      responses:
+        "200":
+          description: Current session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CurrentSession" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Revoke the current session
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      responses:
+        "204":
+          description: Session revoked; cookies cleared.
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/auth/sessions:
+    get:
+      tags: [auth]
+      operationId: listOwnSessions
+      summary: The caller's active sessions (at most 3)
+      responses:
+        "200":
+          description: Active sessions.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ReadinessResponse"
-              example:
-                status: not_ready
-                checks:
-                  database: down
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 3
+                    items: { $ref: "#/components/schemas/SessionSummary" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/auth/sessions/{session_id}:
+    delete:
+      tags: [auth]
+      operationId: revokeOwnSession
+      summary: Revoke one of the caller's sessions
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      parameters:
+        - { name: session_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Revoked. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/authorization/catalog:
+    get:
+      tags: [auth]
+      operationId: getPermissionCatalog
+      summary: Fixed roles, permissions and developer permission bundles
+      responses:
+        "200":
+          description: Catalogue.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PermissionCatalog" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  # ---------------------------------------------------------------- platform
+  /api/v1/platform/organizations:
+    post:
+      tags: [platform]
+      operationId: createOrganization
+      summary: Create an organization and provision its initial Organization Admin
+      description: Requires `platform.organization.create`. The temporary password is returned only in this response.
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateOrganizationRequest" }
+      responses:
+        "201":
+          description: Created.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrganizationCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "428": { $ref: "#/components/responses/IdempotencyKeyRequired" }
+    get:
+      tags: [platform]
+      operationId: listOrganizations
+      summary: List all organizations (metadata and member counts only)
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of organizations.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrganizationPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/platform/organizations/{organization_id}:
+    get:
+      tags: [platform]
+      operationId: getOrganization
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+      responses:
+        "200":
+          description: Organization.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrganizationSummary" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/platform/organizations/{organization_id}/users:
+    get:
+      tags: [platform]
+      operationId: listOrganizationUsersReadOnly
+      summary: Read-only list of an organization's users (no management operations exist for Super Admin)
+      parameters:
+        - $ref: "#/components/parameters/OrganizationId"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of members.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/platform/audit/security-events:
+    get:
+      tags: [platform, audit]
+      operationId: listPlatformSecurityEvents
+      summary: Security and administration audit metadata across all organizations (PlatformAuditScope)
+      parameters:
+        - { name: organization_id, in: query, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/Action"
+        - $ref: "#/components/parameters/Outcome"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of events.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SecurityEventPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/platform/audit/database-activity:
+    get:
+      tags: [platform, audit]
+      operationId: listPlatformDatabaseActivity
+      summary: Database activity audit metadata across all organizations (PlatformAuditScope)
+      parameters:
+        - { name: organization_id, in: query, schema: { type: string, format: uuid } }
+        - $ref: "#/components/parameters/ActivityCategory"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of events.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActivityEventPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  # ---------------------------------------------------------------- organization
+  /api/v1/organization:
+    get:
+      tags: [organization]
+      operationId: getOwnOrganization
+      responses:
+        "200":
+          description: The caller's organization.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Organization" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/organization/members:
+    get:
+      tags: [organization]
+      operationId: listMembers
+      description: Requires `organization.users.read`.
+      parameters:
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/UserStatus" } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of members.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+    post:
+      tags: [organization]
+      operationId: createMember
+      summary: Provision a Developer or Organization Admin with a one-time temporary password
+      description: |
+        Requires `organization.users.manage`; creating an ORGANIZATION_ADMIN additionally requires
+        `organization.admin.promote`. PLATFORM_SUPER_ADMIN cannot be granted.
+      security:
+        - sessionCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateMemberRequest" }
+      responses:
+        "201":
+          description: Created. The temporary password is shown only here.
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "428": { $ref: "#/components/responses/IdempotencyKeyRequired" }
+  /api/v1/organization/members/{user_id}:
+    get:
+      tags: [organization]
+      operationId: getMember
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200":
+          description: Member.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Member" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/organization/members/{user_id}/promote:
+    post:
+      tags: [organization]
+      operationId: promoteMember
+      summary: Promote an eligible (active or pending) Developer to Organization Admin
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200": { $ref: "#/components/responses/MemberResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/organization/members/{user_id}/suspend:
+    post:
+      tags: [organization]
+      operationId: suspendMember
+      summary: Suspend a member and revoke their sessions (refused for the last Organization Admin)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200": { $ref: "#/components/responses/MemberResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/organization/members/{user_id}/reinstate:
+    post:
+      tags: [organization]
+      operationId: reinstateMember
+      summary: Lift a suspension (back to active, or pending_activation if never activated)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200": { $ref: "#/components/responses/MemberResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/organization/members/{user_id}/revoke:
+    post:
+      tags: [organization]
+      operationId: revokeMember
+      summary: Permanently revoke a member (refused for the last Organization Admin)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200": { $ref: "#/components/responses/MemberResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/organization/members/{user_id}/temporary-password:
+    post:
+      tags: [organization]
+      operationId: reissueTemporaryPassword
+      summary: Issue a new temporary password for a member still pending activation
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200":
+          description: New temporary password (shown once).
+          headers:
+            Cache-Control: { $ref: "#/components/headers/NoStore" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TemporaryCredential" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/organization/members/{user_id}/totp-reset:
+    post:
+      tags: [organization]
+      operationId: resetMemberTotp
+      summary: Audited administrator-assisted TOTP reset
+      description: Clears the member's authenticator and recovery codes and revokes their sessions. Their next login requires TOTP re-enrollment. The permanent password is unchanged and never visible.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200": { $ref: "#/components/responses/MemberResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/organization/members/{user_id}/ip-allowlist:
+    get:
+      tags: [organization]
+      operationId: getMemberIpAllowlist
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200":
+          description: Allowlist (empty = no IP restriction).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IpAllowlist" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [organization]
+      operationId: replaceMemberIpAllowlist
+      summary: Replace the member's allowed source addresses / CIDR ranges
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IpAllowlist" }
+      responses:
+        "200":
+          description: Stored allowlist (normalized networks).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IpAllowlist" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/organization/members/{user_id}/grants:
+    get:
+      tags: [organization]
+      operationId: listMemberGrants
+      parameters: [ { $ref: "#/components/parameters/UserId" } ]
+      responses:
+        "200":
+          description: Grants.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 100
+                    items: { $ref: "#/components/schemas/Grant" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [organization]
+      operationId: createMemberGrant
+      summary: Grant a fixed permission bundle at a scope
+      description: |
+        Requires `organization.permissions.manage`. Until projects, environments and database
+        connections exist, only `organization` scope is accepted (`422 scope_not_available`).
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters:
+        - $ref: "#/components/parameters/UserId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateGrantRequest" }
+      responses:
+        "201":
+          description: Granted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Grant" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "428": { $ref: "#/components/responses/IdempotencyKeyRequired" }
+  /api/v1/organization/members/{user_id}/grants/{grant_id}:
+    delete:
+      tags: [organization]
+      operationId: revokeMemberGrant
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters:
+        - $ref: "#/components/parameters/UserId"
+        - { name: grant_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "204": { description: Revoked. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/organization/audit/security-events:
+    get:
+      tags: [organization, audit]
+      operationId: listOrganizationSecurityEvents
+      description: Requires `audit.read`. Own organization only.
+      parameters:
+        - $ref: "#/components/parameters/Action"
+        - $ref: "#/components/parameters/Outcome"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of events.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SecurityEventPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/organization/audit/database-activity:
+    get:
+      tags: [organization, audit]
+      operationId: listOrganizationDatabaseActivity
+      description: Requires `audit.read`. Own organization only.
+      parameters:
+        - $ref: "#/components/parameters/ActivityCategory"
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of events.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ActivityEventPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
 components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: sn_session
+      description: Server-side session (120 min absolute, 30 min idle). Named `__Host-sn_session` outside APP_ENV=local.
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: CSRF token returned at login; required on POST/PUT/DELETE with a session.
   headers:
     NoStore:
-      description: Health responses must not be cached.
-      schema:
-        type: string
-        const: no-store
+      description: Response must not be cached.
+      schema: { type: string, const: no-store }
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,128}$" }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque `next_cursor` from the previous page.
+      schema: { type: string, maxLength: 200 }
+    OrganizationId:
+      name: organization_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    UserId:
+      name: user_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Action:
+      name: action
+      in: query
+      schema: { $ref: "#/components/schemas/SecurityAction" }
+    Outcome:
+      name: outcome
+      in: query
+      schema: { type: string, enum: [success, failure, denied] }
+    ActivityCategory:
+      name: category
+      in: query
+      schema: { $ref: "#/components/schemas/ActivityCategory" }
+    From:
+      name: from
+      in: query
+      description: Inclusive lower bound on `occurred_at` (RFC 3339).
+      schema: { type: string, format: date-time }
+    To:
+      name: to
+      in: query
+      description: Exclusive upper bound on `occurred_at` (RFC 3339).
+      schema: { type: string, format: date-time }
+  responses:
+    InvalidCredentials:
+      description: "Generic authentication failure (`code: invalid_credentials`). Never says which factor failed."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unauthenticated:
+      description: "Missing, expired, idle-timed-out or revoked session (`code: unauthenticated`)."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: "Authenticated but not permitted (`forbidden`), CSRF failure (`csrf_failed`) or source IP not allowed (`ip_not_allowed`)."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: Not found, or not visible to the caller (`not_found`).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Conflict:
+      description: |
+        State conflict. Codes: `username_taken`, `organization_slug_taken`, `last_organization_admin`,
+        `member_not_eligible`, `grant_exists`, `idempotent_request_already_processed` (with `resource_id`),
+        `idempotency_key_reused` (same key, different request).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationFailed:
+      description: Invalid input (`validation_failed`, with `errors`) or `scope_not_available`.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    TooManyAttempts:
+      description: Too many failed attempts for this username or source address (`too_many_attempts`).
+      headers:
+        Retry-After:
+          schema: { type: integer, description: Seconds }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    IdempotencyKeyRequired:
+      description: The `Idempotency-Key` header is missing or malformed (`idempotency_key_required`).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    MemberResponse:
+      description: Updated member.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Member" }
   schemas:
     LivenessResponse:
       type: object
       additionalProperties: false
       required: [status]
       properties:
-        status:
-          type: string
-          const: ok
+        status: { type: string, const: ok }
     ReadinessResponse:
       type: object
       additionalProperties: false
       required: [status, checks]
       properties:
-        status:
-          type: string
-          enum: [ready, not_ready]
+        status: { type: string, enum: [ready, not_ready] }
         checks:
           type: object
           additionalProperties: false
           required: [database]
           properties:
-            database:
-              type: string
-              enum: [up, down]
+            database: { type: string, enum: [up, down] }
     Problem:
-      description: RFC 9457 problem details. Returned for errors (e.g. unknown routes, internal errors).
       type: object
       required: [type, title, status, code]
       properties:
-        type:
+        type: { type: string, example: about:blank }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string, description: Stable machine-readable error code. }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string }
+              message: { type: string }
+        resource_id: { type: string, format: uuid }
+    Username:
+      type: string
+      description: Lowercased on input. Globally unique login identifier.
+      pattern: "^[a-z][a-z0-9._-]{2,63}$"
+    DisplayName:
+      type: string
+      minLength: 1
+      maxLength: 100
+    Role:
+      type: string
+      enum: [PLATFORM_SUPER_ADMIN, ORGANIZATION_ADMIN, DEVELOPER]
+    OrganizationRole:
+      type: string
+      description: Roles an Organization Admin may assign. PLATFORM_SUPER_ADMIN is never assignable.
+      enum: [ORGANIZATION_ADMIN, DEVELOPER]
+    UserStatus:
+      type: string
+      enum: [pending_activation, active, suspended, revoked]
+    Permission:
+      type: string
+      enum:
+        - organization.users.read
+        - organization.users.manage
+        - organization.admin.promote
+        - organization.permissions.manage
+        - connection.read
+        - connection.manage
+        - schema.read
+        - query.execute.read
+        - query.execute.write
+        - data.update
+        - data.bulk_update
+        - production.write
+        - audit.read
+        - platform.organization.create
+        - platform.organization.read
+        - platform.audit.read_all
+    Bundle:
+      type: string
+      enum: [DATABASE_READ, DATABASE_WRITE, BULK_UPDATE, PRODUCTION_WRITE]
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username: { type: string, maxLength: 64 }
+        password: { type: string, maxLength: 256, format: password }
+    FlowTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [flow_token]
+      properties:
+        flow_token: { type: string, maxLength: 128 }
+    FlowStepResponse:
+      type: object
+      required: [next_step, flow_token, flow_expires_at]
+      properties:
+        next_step: { type: string, enum: [totp, totp_enrollment] }
+        flow_token: { type: string, description: Single-purpose, short-lived token for the next step. }
+        flow_expires_at: { type: string, format: date-time }
+    LoginTotpRequest:
+      type: object
+      additionalProperties: false
+      required: [flow_token]
+      properties:
+        flow_token: { type: string, maxLength: 128 }
+        code: { type: string, pattern: "^[0-9]{6}$" }
+        recovery_code: { type: string, maxLength: 32 }
+    VerifyTotpRequest:
+      type: object
+      additionalProperties: false
+      required: [flow_token, code]
+      properties:
+        flow_token: { type: string, maxLength: 128 }
+        code: { type: string, pattern: "^[0-9]{6}$" }
+    SetPasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [flow_token, new_password, confirm_password]
+      properties:
+        flow_token: { type: string, maxLength: 128 }
+        new_password: { type: string, minLength: 12, maxLength: 128, format: password }
+        confirm_password: { type: string, maxLength: 128, format: password }
+    NextStepResponse:
+      type: object
+      required: [next_step]
+      properties:
+        next_step: { type: string, enum: [set_password, login] }
+    TotpEnrollment:
+      type: object
+      required: [otpauth_uri, secret, qr_svg, recovery_codes]
+      properties:
+        otpauth_uri: { type: string, description: "otpauth://totp/... (SHA1, 6 digits, 30 s): Google Authenticator compatible" }
+        secret: { type: string, description: Base32 secret for manual entry. }
+        qr_svg: { type: string, description: SVG image of the otpauth URI. }
+        recovery_codes:
+          type: array
+          minItems: 10
+          maxItems: 10
+          items: { type: string }
+    LoginResult:
+      type: object
+      required: [csrf_token, session]
+      properties:
+        csrf_token: { type: string }
+        session: { $ref: "#/components/schemas/CurrentSession" }
+    CurrentSession:
+      type: object
+      required: [session_id, user, expires_at, idle_expires_at, permissions]
+      properties:
+        session_id: { type: string, format: uuid }
+        user: { $ref: "#/components/schemas/SessionUser" }
+        expires_at: { type: string, format: date-time, description: Absolute expiry (created + 120 min). }
+        idle_expires_at: { type: string, format: date-time, description: Last activity + 30 min. Authoritative; clients must not extend it. }
+        permissions:
+          type: array
+          description: Effective permissions at the caller's own organization (or platform) scope.
+          items: { $ref: "#/components/schemas/Permission" }
+    SessionUser:
+      type: object
+      required: [id, username, display_name, role]
+      properties:
+        id: { type: string, format: uuid }
+        username: { $ref: "#/components/schemas/Username" }
+        display_name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        organization_id: { type: [string, "null"], format: uuid }
+    SessionSummary:
+      type: object
+      required: [id, created_at, last_seen_at, expires_at, current]
+      properties:
+        id: { type: string, format: uuid }
+        source_ip: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        current: { type: boolean }
+    PermissionCatalog:
+      type: object
+      required: [permissions, roles, bundles]
+      properties:
+        permissions:
+          type: array
+          items: { $ref: "#/components/schemas/Permission" }
+        roles:
+          type: array
+          items:
+            type: object
+            required: [role, permissions]
+            properties:
+              role: { $ref: "#/components/schemas/Role" }
+              permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+        bundles:
+          type: array
+          items:
+            type: object
+            required: [bundle, permissions]
+            properties:
+              bundle: { $ref: "#/components/schemas/Bundle" }
+              permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+    CreateOrganizationRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name, initial_admin]
+      properties:
+        slug: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,62}$" }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        initial_admin:
+          type: object
+          additionalProperties: false
+          required: [username, display_name]
+          properties:
+            username: { $ref: "#/components/schemas/Username" }
+            display_name: { $ref: "#/components/schemas/DisplayName" }
+    Organization:
+      type: object
+      required: [id, slug, name, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+    OrganizationSummary:
+      allOf:
+        - $ref: "#/components/schemas/Organization"
+        - type: object
+          required: [member_count, active_admin_count]
+          properties:
+            member_count: { type: integer, description: Non-revoked members. }
+            active_admin_count: { type: integer }
+    OrganizationPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/OrganizationSummary" } }
+        next_cursor: { type: [string, "null"] }
+    TemporaryCredential:
+      type: object
+      required: [temporary_password, expires_at]
+      properties:
+        temporary_password: { type: string, description: Shown once. Single use. Only its hash is stored. }
+        expires_at: { type: string, format: date-time }
+    OrganizationCreated:
+      type: object
+      required: [organization, initial_admin, credential]
+      properties:
+        organization: { $ref: "#/components/schemas/Organization" }
+        initial_admin: { $ref: "#/components/schemas/Member" }
+        credential: { $ref: "#/components/schemas/TemporaryCredential" }
+    Member:
+      type: object
+      required: [id, username, display_name, role, status, mfa_enrolled, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        username: { $ref: "#/components/schemas/Username" }
+        display_name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        status: { $ref: "#/components/schemas/UserStatus" }
+        mfa_enrolled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        activated_at: { type: [string, "null"], format: date-time }
+    MemberPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Member" } }
+        next_cursor: { type: [string, "null"] }
+    CreateMemberRequest:
+      type: object
+      additionalProperties: false
+      required: [username, display_name, role]
+      properties:
+        username: { $ref: "#/components/schemas/Username" }
+        display_name: { $ref: "#/components/schemas/DisplayName" }
+        role: { $ref: "#/components/schemas/OrganizationRole" }
+        initial_access:
           type: string
-          example: about:blank
-        title:
-          type: string
-          example: Resource not found
-        status:
-          type: integer
-          example: 404
-        code:
-          type: string
-          description: Stable machine-readable error code.
-          example: not_found
+          enum: [enabled, suspended]
+          default: enabled
+          description: "`enabled`: the member can activate immediately. `suspended`: created suspended; activation possible after reinstatement."
+    MemberCreated:
+      type: object
+      required: [member, credential]
+      properties:
+        member: { $ref: "#/components/schemas/Member" }
+        credential: { $ref: "#/components/schemas/TemporaryCredential" }
+    IpAllowlist:
+      type: object
+      additionalProperties: false
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          maxItems: 32
+          description: IPv4/IPv6 addresses or CIDR ranges. Empty = no restriction.
+          items: { type: string, example: 192.168.1.0/24 }
+    GrantScope:
+      type: object
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: { type: string, enum: [organization, project, environment, connection] }
+        id: { type: [string, "null"], format: uuid, description: Required for non-organization scopes. }
+    CreateGrantRequest:
+      type: object
+      additionalProperties: false
+      required: [bundle, scope]
+      properties:
+        bundle: { $ref: "#/components/schemas/Bundle" }
+        scope: { $ref: "#/components/schemas/GrantScope" }
+    Grant:
+      type: object
+      required: [id, user_id, bundle, scope, permissions, created_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        bundle: { $ref: "#/components/schemas/Bundle" }
+        scope:
+          type: object
+          required: [type, id]
+          properties:
+            type: { type: string, enum: [organization, project, environment, connection] }
+            id: { type: string, format: uuid }
+        permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string, format: uuid }
+    SecurityAction:
+      type: string
+      enum:
+        - platform.bootstrap.completed
+        - platform.bootstrap.credential_reissued
+        - auth.login.password_verified
+        - auth.login.failed
+        - auth.login.throttled
+        - auth.login.succeeded
+        - auth.totp.verification_failed
+        - auth.totp.replay_rejected
+        - auth.recovery_code.used
+        - auth.totp.enrollment_started
+        - auth.totp.enrolled
+        - auth.ip.denied
+        - session.created
+        - session.expired
+        - session.revoked
+        - user.created
+        - user.activated
+        - user.suspended
+        - user.reinstated
+        - user.revoked
+        - user.temporary_password_reissued
+        - user.totp_reset
+        - organization.created
+        - organization.admin.promoted
+        - permission.granted
+        - permission.revoked
+        - ip_allowlist.changed
+    SecurityEvent:
+      type: object
+      description: Metadata only. Never contains credentials, tokens, TOTP secrets, recovery codes, SQL or record values.
+      required: [id, occurred_at, action, outcome, details, seq]
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: [string, "null"], format: uuid }
+        seq: { type: integer, description: Position in the organization (or platform) stream. }
+        occurred_at: { type: string, format: date-time }
+        action: { $ref: "#/components/schemas/SecurityAction" }
+        outcome: { type: string, enum: [success, failure, denied] }
+        actor_user_id: { type: [string, "null"], format: uuid }
+        target_type: { type: [string, "null"], enum: [user, organization, session, grant, null] }
+        target_id: { type: [string, "null"], format: uuid }
+        source_ip: { type: [string, "null"] }
+        request_id: { type: [string, "null"], format: uuid }
+        details:
+          type: object
+          description: Bounded (≤ 2 KiB) map of short string/integer/boolean metadata, e.g. `reason`, `role`, `bundle`.
+          additionalProperties: { oneOf: [ { type: string, maxLength: 128 }, { type: integer }, { type: boolean } ] }
+    SecurityEventPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/SecurityEvent" } }
+        next_cursor: { type: [string, "null"] }
+    ActivityCategory:
+      type: string
+      enum:
+        - database.schema.viewed
+        - database.query.read_executed
+        - database.query.write_executed
+        - database.data.updated
+        - database.data.bulk_updated
+        - database.connection.tested
+        - database.connection.disconnected
+    ActivityEvent:
+      type: object
+      description: One compact event per completed operation. Never contains query text, parameters, results or records.
+      required: [id, organization_id, actor_user_id, category, occurred_at, result, duration_ms]
+      properties:
+        id: { type: string, format: uuid }
+        organization_id: { type: string, format: uuid }
+        project_id: { type: [string, "null"], format: uuid }
+        environment_id: { type: [string, "null"], format: uuid }
+        connection_id: { type: [string, "null"], format: uuid }
+        actor_user_id: { type: string, format: uuid }
+        category: { $ref: "#/components/schemas/ActivityCategory" }
+        occurred_at: { type: string, format: date-time }
+        source_ip: { type: [string, "null"] }
+        result: { type: string, enum: [success, failure, denied, cancelled] }
+        duration_ms: { type: integer, minimum: 0 }
+        affected_rows: { type: [integer, "null"], minimum: 0 }
+        request_id: { type: [string, "null"], format: uuid }
+    ActivityEventPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/ActivityEvent" } }
+        next_cursor: { type: [string, "null"] }

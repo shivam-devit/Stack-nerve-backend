@@ -10,6 +10,8 @@ use std::time::Duration;
 use secrecy::ExposeSecret;
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::config::{DatabaseConfig, DatabaseSslMode};
 
@@ -22,6 +24,117 @@ const POOL_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fail migrations fast instead of queueing behind long-held locks.
 const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Row-level-security context for one transaction.
+///
+/// Every query against tenant tables runs inside a transaction opened by [`begin`], which sets
+/// these values with `set_config(..., true)` (transaction-local, so pooled connections never
+/// leak context). Constructors are the only way to build a scope; there is deliberately no
+/// "all organizations" data scope.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DbScope {
+    organization: Option<Uuid>,
+    actor: Option<Uuid>,
+    platform_registry: bool,
+    platform_audit: bool,
+    read_only: bool,
+}
+
+impl DbScope {
+    /// No tenant context: only non-tenant tables and the narrow lookup functions are usable.
+    pub fn anonymous() -> Self {
+        Self::default()
+    }
+
+    /// An actor working inside its own organization (or, for platform users, on its own rows).
+    pub fn tenant(actor: Uuid, organization: Option<Uuid>) -> Self {
+        Self {
+            organization,
+            actor: Some(actor),
+            ..Self::default()
+        }
+    }
+
+    /// Super Admin organization registry. `new_organization` is set only while provisioning
+    /// that organization (its first rows must satisfy the tenant policies).
+    pub fn platform_registry(actor: Uuid, new_organization: Option<Uuid>) -> Self {
+        Self {
+            organization: new_organization,
+            actor: Some(actor),
+            platform_registry: true,
+            ..Self::default()
+        }
+    }
+
+    /// READ ONLY transaction inside one organization: the Super Admin's read-only view of an
+    /// organization's users, and organization audit reads.
+    pub fn tenant_read_only(actor: Uuid, organization: Uuid) -> Self {
+        Self {
+            organization: Some(organization),
+            actor: Some(actor),
+            read_only: true,
+            ..Self::default()
+        }
+    }
+
+    /// Background task inside one organization (e.g. audit checkpointing); no user actor.
+    pub fn organization_task(organization: Uuid) -> Self {
+        Self {
+            organization: Some(organization),
+            ..Self::default()
+        }
+    }
+
+    /// PlatformAuditScope: read-only access to audit tables of every organization.
+    /// Built only via `audit::PlatformAuditScope`.
+    pub(crate) fn platform_audit(actor: Option<Uuid>) -> Self {
+        Self {
+            actor,
+            platform_audit: true,
+            read_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn organization(&self) -> Option<Uuid> {
+        self.organization
+    }
+}
+
+/// Begin a transaction with the given RLS scope applied.
+pub async fn begin(
+    pool: &PgPool,
+    scope: DbScope,
+) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx: Transaction<'static, Postgres> = if scope.read_only {
+        pool.begin_with("BEGIN READ ONLY").await?
+    } else {
+        pool.begin().await?
+    };
+    sqlx::query(
+        "SELECT set_config('stacknerve.org_id', $1, true), set_config('stacknerve.actor_id', $2, true), \
+         set_config('stacknerve.platform_registry', $3, true), set_config('stacknerve.platform_audit', $4, true)",
+    )
+    .bind(scope.organization.map(|id| id.to_string()).unwrap_or_default())
+    .bind(scope.actor.map(|id| id.to_string()).unwrap_or_default())
+    .bind(if scope.platform_registry { "on" } else { "" })
+    .bind(if scope.platform_audit { "on" } else { "" })
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
+
+/// SQLSTATE of a database error, if any.
+pub fn sqlstate(error: &sqlx::Error) -> Option<String> {
+    error
+        .as_database_error()
+        .and_then(|e| e.code().map(|code| code.into_owned()))
+}
+
+/// Name of the violated constraint for unique/check violations.
+pub fn constraint(error: &sqlx::Error) -> Option<&str> {
+    error.as_database_error().and_then(|e| e.constraint())
+}
 
 /// Purpose of a pool. Determines session-level safety settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +169,23 @@ impl DatabaseError {
         match self {
             Self::Timeout(_) => "timeout",
             Self::Sqlx(error) => classify_sqlx_error(error),
+        }
+    }
+
+    pub fn classify(error: &sqlx::Error) -> &'static str {
+        classify_sqlx_error(error)
+    }
+
+    /// Server-side diagnostic text: SQLSTATE and primary message only (no DETAIL, which can
+    /// echo row values; bind parameters are never part of either).
+    pub fn describe(error: &sqlx::Error) -> String {
+        match error {
+            sqlx::Error::Database(db) => format!(
+                "SQLSTATE {} {}",
+                db.code().as_deref().unwrap_or("?"),
+                db.message()
+            ),
+            other => other.to_string(),
         }
     }
 }

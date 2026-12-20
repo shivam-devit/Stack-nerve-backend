@@ -2,16 +2,18 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
+use crate::clock::SystemClock;
 use crate::config::{Config, ConfigError, ConfigProfile};
 use crate::db::{self, MigrationError, MigrationReport, PoolPurpose};
 use crate::http;
 use crate::shutdown;
-use crate::state::AppState;
+use crate::state::{AppState, StateError};
 use crate::telemetry::{self, TelemetryError};
 
 /// Failures before logging is available. Binaries print these to stderr.
@@ -48,6 +50,10 @@ pub enum StartupError {
     },
     #[error("HTTP server error: {0}")]
     Serve(#[source] io::Error),
+    #[error("security configuration missing (API profile required)")]
+    MissingSecurity,
+    #[error(transparent)]
+    State(#[from] StateError),
 }
 
 /// Run the API server until a shutdown signal is received.
@@ -91,7 +97,22 @@ pub async fn run_api(config: Config) -> Result<(), StartupError> {
         .map_err(|source| StartupError::Bind { addr, source })?;
     tracing::info!(address = %addr, "HTTP server listening");
 
-    let state: AppState = AppState::new(pool.clone(), readiness_timeout);
+    let security = config
+        .security
+        .as_ref()
+        .ok_or(StartupError::MissingSecurity)?;
+    let state: AppState = AppState::new(
+        pool.clone(),
+        readiness_timeout,
+        security,
+        Arc::new(SystemClock),
+    )?;
+    if !security.trusted_proxies.is_empty() {
+        tracing::info!(
+            trusted_proxies = security.trusted_proxies.len(),
+            "X-Forwarded-For accepted only from configured trusted proxies"
+        );
+    }
     let result: io::Result<()> =
         http::serve(listener, http::router(state), shutdown::signal()).await;
 

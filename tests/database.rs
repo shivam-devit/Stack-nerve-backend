@@ -87,7 +87,13 @@ async fn readiness_is_ok_with_database_available() {
 
     let config = load(ConfigProfile::Api);
     let pool = db::create_lazy_pool(&config.database, PoolPurpose::Api);
-    let state = stacknerve::state::AppState::new(pool.clone(), Duration::from_secs(5));
+    let state = stacknerve::state::AppState::new(
+        pool.clone(),
+        Duration::from_secs(5),
+        config.security.as_ref().unwrap(),
+        std::sync::Arc::new(stacknerve::clock::SystemClock),
+    )
+    .unwrap();
     let response = stacknerve::http::router(state)
         .oneshot(Request::get("/health/ready").body(Body::empty()).unwrap())
         .await

@@ -1,23 +1,165 @@
-//! HTTP-facing error type.
+//! Application error type and its HTTP mapping.
 //!
-//! Handlers return `Result<_, ApiError>`. Responses use RFC 9457 `application/problem+json`
-//! and never expose internal error details; the detail is logged server-side instead.
+//! Use cases return `Result<_, ApiError>`. Responses use RFC 9457 `application/problem+json`
+//! with a stable `code` and never expose internal details; those are logged server-side.
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use uuid::Uuid;
+
+use crate::audit::AuditForbidden;
 
 const PROBLEM_JSON: &str = "application/problem+json";
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: String,
+    pub message: String,
+}
+
+impl FieldError {
+    pub fn new(field: &str, message: &str) -> Self {
+        Self {
+            field: field.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
+    #[error("invalid credentials")]
+    InvalidCredentials,
+    #[error("unauthenticated")]
+    Unauthenticated,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("CSRF validation failed")]
+    CsrfFailed,
+    #[error("source IP not allowed")]
+    IpNotAllowed,
     #[error("resource not found")]
     NotFound,
+    #[error("conflict: {code}")]
+    Conflict {
+        code: &'static str,
+        title: &'static str,
+    },
+    #[error("idempotent request already processed")]
+    IdempotentReplay { resource_id: Uuid },
+    #[error("idempotency key reused with a different request")]
+    IdempotencyKeyReused,
+    #[error("Idempotency-Key header required")]
+    IdempotencyKeyRequired,
+    #[error("validation failed")]
+    Validation(Vec<FieldError>),
+    #[error("scope not available")]
+    ScopeNotAvailable,
+    #[error("too many attempts")]
+    TooManyAttempts { retry_after_secs: u64 },
     #[error("service unavailable")]
     ServiceUnavailable,
     /// Unexpected failure. The inner message is logged, never returned to the client.
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl ApiError {
+    pub fn validation(field: &str, message: &str) -> Self {
+        Self::Validation(vec![FieldError::new(field, message)])
+    }
+
+    pub fn conflict(code: &'static str, title: &'static str) -> Self {
+        Self::Conflict { code, title }
+    }
+
+    fn parts(&self) -> (StatusCode, &'static str, &'static str) {
+        match self {
+            Self::InvalidCredentials => (
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "Invalid credentials",
+            ),
+            Self::Unauthenticated => (
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+                "Authentication required",
+            ),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden", "Forbidden"),
+            Self::CsrfFailed => (
+                StatusCode::FORBIDDEN,
+                "csrf_failed",
+                "CSRF validation failed",
+            ),
+            Self::IpNotAllowed => (
+                StatusCode::FORBIDDEN,
+                "ip_not_allowed",
+                "Source address not allowed",
+            ),
+            Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "Resource not found"),
+            Self::Conflict { code, title } => (StatusCode::CONFLICT, code, title),
+            Self::IdempotentReplay { .. } => (
+                StatusCode::CONFLICT,
+                "idempotent_request_already_processed",
+                "Request with this Idempotency-Key was already processed",
+            ),
+            Self::IdempotencyKeyReused => (
+                StatusCode::CONFLICT,
+                "idempotency_key_reused",
+                "Idempotency-Key was used for a different request",
+            ),
+            Self::IdempotencyKeyRequired => (
+                StatusCode::PRECONDITION_REQUIRED,
+                "idempotency_key_required",
+                "Idempotency-Key header required",
+            ),
+            Self::Validation(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_failed",
+                "Validation failed",
+            ),
+            Self::ScopeNotAvailable => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "scope_not_available",
+                "Scope type not available yet",
+            ),
+            Self::TooManyAttempts { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                "Too many attempts",
+            ),
+            Self::ServiceUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "Service unavailable",
+            ),
+            Self::Internal(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Internal server error",
+            ),
+        }
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        let kind: &str = crate::db::DatabaseError::classify(&error);
+        match kind {
+            "pool_timeout" | "unreachable" | "pool_closed" => Self::ServiceUnavailable,
+            _ => Self::Internal(format!(
+                "database error ({kind}): {}",
+                crate::db::DatabaseError::describe(&error)
+            )),
+        }
+    }
+}
+
+impl From<AuditForbidden> for ApiError {
+    fn from(_: AuditForbidden) -> Self {
+        Self::Forbidden
+    }
 }
 
 /// RFC 9457 problem details body.
@@ -28,47 +170,50 @@ pub struct Problem {
     pub title: &'static str,
     pub status: u16,
     pub code: &'static str,
-}
-
-impl ApiError {
-    fn status(&self) -> StatusCode {
-        match self {
-            Self::NotFound => StatusCode::NOT_FOUND,
-            Self::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-
-    fn code(&self) -> &'static str {
-        match self {
-            Self::NotFound => "not_found",
-            Self::ServiceUnavailable => "service_unavailable",
-            Self::Internal(_) => "internal_error",
-        }
-    }
-
-    fn title(&self) -> &'static str {
-        match self {
-            Self::NotFound => "Resource not found",
-            Self::ServiceUnavailable => "Service unavailable",
-            Self::Internal(_) => "Internal server error",
-        }
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errors: Option<Vec<FieldError>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<Uuid>,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if let Self::Internal(detail) = &self {
-            tracing::error!(error = %detail, "unexpected application error");
+        match &self {
+            Self::Internal(detail) => {
+                tracing::error!(error = %detail, "unexpected application error")
+            }
+            Self::ServiceUnavailable => {
+                tracing::warn!("request failed: platform database unavailable")
+            }
+            _ => {}
         }
-        let status: StatusCode = self.status();
+        let (status, code, title) = self.parts();
+        let resource_id: Option<Uuid> = match &self {
+            Self::IdempotentReplay { resource_id } => Some(*resource_id),
+            _ => None,
+        };
+        let retry_after: Option<u64> = match &self {
+            Self::TooManyAttempts { retry_after_secs } => Some(*retry_after_secs),
+            _ => None,
+        };
         let body = Problem {
             kind: "about:blank",
-            title: self.title(),
+            title,
             status: status.as_u16(),
-            code: self.code(),
+            code,
+            errors: match self {
+                Self::Validation(errors) => Some(errors),
+                _ => None,
+            },
+            resource_id,
         };
-        problem_response(status, &body)
+        let mut response: Response = problem_response(status, &body);
+        if let Some(seconds) = retry_after
+            && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        response
     }
 }
 
@@ -97,6 +242,8 @@ pub fn panic_response(payload: Box<dyn std::any::Any + Send + 'static>) -> Respo
             title: "Internal server error",
             status: status.as_u16(),
             code: "internal_error",
+            errors: None,
+            resource_id: None,
         },
     )
 }

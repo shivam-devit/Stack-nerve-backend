@@ -1,7 +1,7 @@
 # StackNerve Backend Architecture
 
-Status: **Phase 1 baseline** (foundation implemented; product features designed, not implemented).
-Scope source: StackNerve Phase 1 brief. Items marked **APPROVAL REQUIRED** are recommendations, not decisions.
+Status: **Phase 2** (foundation, identity, organization administration, fixed RBAC and audit implemented; database features designed, not implemented).
+Scope source: StackNerve Phase 1 and Phase 2 briefs. Items marked **APPROVAL REQUIRED** are recommendations, not decisions.
 
 ---
 
@@ -72,9 +72,10 @@ flowchart TB
 | Module | Owns | Must not |
 |---|---|---|
 | `config`, `telemetry`, `http`, `db`, `error`, `app` | **Phase 1 (implemented)**: bootstrap, config, server, platform pool, diagnostics | contain product logic |
-| `identity` | users, password hashes, TOTP secrets, recovery codes, sessions | evaluate permissions |
-| `tenancy` | organizations, projects, environments, memberships | access target DBs |
-| `authorization` | roles, grants, permission evaluation | perform I/O on target DBs |
+| `identity` | **Phase 2 (implemented)**: credentials, TOTP, recovery codes, auth flows, sessions, throttling, Super Admin bootstrap | evaluate permissions |
+| `organizations` | **Phase 2 (implemented)**: organization registry (platform), members, grants, IP allowlists. Projects/environments later | access target DBs |
+| `authorization` | **Phase 2 (implemented)**: fixed roles, permission catalogue, bundles, in-memory evaluation | perform I/O |
+| `security`, `net`, `clock` | **Phase 2 (implemented)**: Argon2id, AES-256-GCM secret box, TOTP, tokens; client-IP resolution; time source | contain product rules |
 | `connections` | connection registry, encrypted credentials, rotation, pool registry, global budgets | expose raw credentials outside the module |
 | `connectors` | `DatabaseConnector` trait + capability traits; `postgres` adapter | know about orgs/users/RBAC |
 | `explorer` | schema/relationship discovery, metadata caching | run user SQL |
@@ -101,64 +102,145 @@ flowchart TB
 
 Hierarchy: `organization → project → environment → database connection`.
 
-* Every tenant-owned platform table carries `organization_id` (non-null, FK). Child tables also carry
+* Every tenant-owned platform table carries `organization_id` (FK). Child tables also carry
   their parent ids so authorization can be checked without extra joins.
-* **All** repository functions take an `OrganizationScope` (validated org id from the authenticated session)
-  and include `organization_id = $1` in every query. There is no query API without a scope.
-* Defense in depth: PostgreSQL Row-Level Security on tenant tables keyed by a per-transaction
-  `SET LOCAL stacknerve.organization_id`. **APPROVAL REQUIRED** (D-07).
+* Every organization-owned query includes an explicit `organization_id = $n` taken from the authenticated
+  principal (never from the URL or body), so an id from another organization yields `404` (IDOR-safe).
+* **Row-level security (implemented, Phase 2).** Every platform transaction is opened through
+  `db::begin(pool, DbScope)`, which sets transaction-local settings (`set_config(..., true)`, so pooled
+  connections never leak context): `stacknerve.org_id`, `stacknerve.actor_id`,
+  `stacknerve.platform_registry`, `stacknerve.platform_audit`. Policies on every tenant table admit only
+  rows of that organization (or the actor's own rows). Without context, queries see nothing.
+* `DbScope` constructors are the only way to build a scope and there is deliberately **no general
+  cross-tenant scope**:
+  * `tenant(actor, org)`: normal work inside one organization;
+  * `tenant_read_only(actor, org)`: `BEGIN READ ONLY`, used for the Super Admin's view of one organization's users and for organization audit reads;
+  * `platform_registry(actor, new_org)`: organization registry (list/create organizations) only;
+  * `platform_audit` (built only through `audit::PlatformAuditScope`): read-only, and RLS opens only the audit tables;
+  * `anonymous()`: pre-authentication; only narrow `SECURITY DEFINER` lookups by exact key
+    (`auth_lookup_user/session/flow`) that return identifiers, never credential data.
+* Database guards that hold even for buggy application code: the runtime role cannot create platform
+  (Super Admin) users, cannot change a user's organization, username or platform role (trigger
+  `guard_user_identity`), and cannot read or write bootstrap state.
 * Target databases are isolated per connection: separate pools, separate credentials, never shared across orgs.
 * IDs are UUIDv7 (time-ordered, non-guessable enough for URLs; authorization never relies on secrecy of ids).
 
 ---
 
-## 4. Identity, sessions, TOTP
+## 4. Identity, sessions, TOTP (implemented in Phase 2)
 
-### 4.1 Lifecycle (approved requirements)
+### 4.1 Roles and accounts
 
-1. **Admin provisions** a user (email, org membership, roles). No self-registration.
-2. System issues a **single-use, time-limited setup token** (hash stored, cleartext delivered once).
-3. User sets **their own password** (Argon2id hash; breached/weak password checks) and **enrolls TOTP**.
-4. Login = password + TOTP code (RFC 6238, SHA-1, 6 digits, 30 s step, ±1 step skew;
-   Google Authenticator compatible). Used time-steps are recorded to prevent replay.
-5. Session issued with **absolute maximum lifetime 120 minutes**; no extension beyond that.
+Exactly three roles: `PLATFORM_SUPER_ADMIN` (no organization), `ORGANIZATION_ADMIN` (several per
+organization, no Owner role) and `DEVELOPER`. Login identifier: **username only** (globally unique,
+`^[a-z][a-z0-9._-]{2,63}$`, lowercased). Account states: `pending_activation → active ⇄ suspended → revoked`
+(revoked is terminal).
+
+### 4.2 Super Admin bootstrap
+
+No HTTP endpoint exists. The local operator runs `stacknerve-admin bootstrap-super-admin` with the
+**migration (owner) role**. It creates the Super Admin as `pending_activation` with a random temporary
+password (printed once, Argon2id hash stored) and inserts the singleton `platform_bootstrap` row, so the
+command refuses to run again. `--reissue` only replaces the temporary password while the Super Admin has
+never been activated. Activation follows the normal onboarding flow (TOTP and then a permanent password). The runtime
+role cannot read or write `platform_bootstrap` and cannot insert platform users (RLS).
+
+### 4.3 Onboarding and login flows
 
 ```mermaid
 sequenceDiagram
     participant U as User
     participant API as stacknerve-api
     participant P as Platform DB
-    U->>API: POST /auth/login (email, password)
-    API->>P: load user + Argon2id hash (constant-time path for unknown users)
-    API-->>U: 200 mfa_required (short-lived challenge id)
-    U->>API: POST /auth/totp (challenge, code)
-    API->>P: verify code, reject reused time-step, create session (expires_at = now + 120 min)
-    API-->>U: Set-Cookie: session (HttpOnly, Secure, SameSite=Strict)
-    Note over API,P: Every request: lookup session hash, check expires_at, revoked_at, user status
+    Note over U,P: Onboarding (temporary password from an administrator, shown to them once)
+    U->>API: POST /auth/login (username, temporary password)
+    API->>P: verify Argon2id; consume temporary password (single use, 24 h TTL)
+    API-->>U: next_step=totp_enrollment, flow token (15 min)
+    U->>API: POST /auth/enrollment/totp
+    API-->>U: otpauth URI, QR (SVG), base32 secret, 10 recovery codes (shown once)
+    U->>API: POST /auth/enrollment/totp/verify (code)
+    U->>API: POST /auth/enrollment/password (new, confirm)
+    API->>P: store password hash + encrypted TOTP secret, status=active (one transaction, audited)
+    Note over U,P: Login
+    U->>API: POST /auth/login (username, password)
+    API-->>U: next_step=totp, flow token (5 min); never a session
+    U->>API: POST /auth/login/totp (code or recovery_code)
+    API->>P: atomic replay check, create session (cap 3), audit
+    API-->>U: Set-Cookie sn_session (HttpOnly) + sn_csrf, csrf_token
 ```
 
-* Session token: 256-bit random; only its SHA-256 hash is stored. Server-side sessions (revocable),
-  not self-contained JWTs.
-* Idle timeout inside the 120-minute cap: **APPROVAL REQUIRED** (D-04).
-* TOTP secret encrypted at rest with the same envelope encryption as DB credentials.
-* Recovery: one-time recovery codes (hashed) issued at enrollment, plus admin-initiated TOTP reset that
-  invalidates all sessions and requires re-enrollment. Exact recovery policy: **APPROVAL REQUIRED** (D-05).
-* Login throttling per account and per source IP; generic error messages.
+* **Flow tokens**: 256-bit, hash-only storage, single purpose (`login_mfa`, `onboarding`, `mfa_enrollment`),
+  one open flow per user, at most 5 failed codes per flow. No account access exists before MFA enrollment:
+  only a completed `login_mfa` flow creates a session.
+* **Passwords**: Argon2id m=19 MiB, t=2, p=1 (OWASP minimum; benchmark on deployment hardware), bounded
+  concurrent hashing (semaphore) on the blocking pool; a dummy hash is verified for unknown or inactive
+  accounts so timing does not reveal them. Policy: 12–128 characters, must not contain the username,
+  confirmation must match. Administrators never see permanent passwords.
+* **TOTP**: RFC 6238 (HMAC-SHA1, 6 digits, 30 s, ±1 step), Google Authenticator compatible (verified against
+  the RFC vectors and an independent implementation). Secret encrypted at rest with AES-256-GCM
+  (`SECRETS_ENCRYPTION_KEY`, AAD binds it to the user id, key version stored). Replay protection: a
+  conditional `UPDATE … SET totp_last_step = $step WHERE totp_last_step < $step` accepts each time step at
+  most once, even under concurrency.
+* **Recovery**: 10 one-time recovery codes (50-bit, stored as user-bound SHA-256) and an audited
+  administrator TOTP reset (clears factor and codes, revokes sessions; the next login re-enrolls).
+* **Throttling** (platform DB, atomic upserts, works across instances): 10 failures per username and 100 per
+  source address per 15 minutes. Bucket keys are hashes; attempted usernames are not stored.
+* **Generic errors**: every credential failure is `401 invalid_credentials`, including unknown user, wrong
+  password, expired or used temporary password, inactive account and a login from an address that is not allowed.
+
+### 4.4 Sessions
+
+* 256-bit random token in an HttpOnly, `SameSite=Strict` cookie (`Secure` and the `__Host-` prefix outside
+  `APP_ENV=local`); only its SHA-256 is stored. CSRF: a second random token returned at login (body and
+  readable cookie). Every POST/PUT/DELETE must echo it in `X-CSRF-Token`, compared in constant time with
+  the hash stored on the session.
+* **120 minutes absolute** from successful password and TOTP, and **30 minutes idle**. Both are checked by the server on
+  every request in one conditional `UPDATE`. The response carries authoritative `expires_at` and `idle_expires_at`.
+* **At most 3 concurrent sessions**: creating a session locks the user row and revokes all but the newest
+  three (`session_limit`, audited).
+* Immediate revocation: logout, own-session revoke, suspension, revocation and TOTP reset.
+* Per request: one narrow lookup plus **one statement** that touches the session and returns the user status,
+  IP allowlist and all grants (no per-permission queries; verified by a query-count test).
+
+### 4.5 Source IP and allowlists
+
+The TCP peer address is authoritative. `X-Forwarded-For` is used only when the peer is in `TRUSTED_PROXIES`
+(right-most untrusted hop); other forwarded headers are ignored. Per-user allowlists (≤ 32 IPs/CIDRs;
+empty = unrestricted) are enforced at login, at every TOTP/enrollment step and on every authenticated
+request (`403 ip_not_allowed`). An administrator cannot save an allowlist that excludes its own current address.
 
 ---
 
-## 5. Authorization (RBAC)
+## 5. Authorization (implemented in Phase 2)
 
-* Grants: `(principal, role, scope)` where scope ∈ {organization, project, environment, database connection}.
-* Permissions are fine-grained verbs (`connection.read`, `schema.read`, `query.execute.read`,
-  `query.execute.write`, `data.update`, `data.bulk_update`, `credential.rotate`, `audit.read`, …).
-  Roles are named permission sets.
-* Evaluation: effective permissions = union of grants on the target scope and all ancestors
-  (org ⊃ project ⊃ environment ⊃ connection). Deny rules are not supported initially (simpler, auditable).
-* Implementation: load the principal's grants once per request (single indexed query), evaluate in memory
-  with a `HashMap<ScopeId, PermissionSet>` (bitset). No per-check database calls (avoids N+1).
-* Authorization is enforced in the **application layer** (use cases), not only in HTTP routes.
-* Built-in role catalogue and whether orgs may define custom roles: **APPROVAL REQUIRED** (D-06).
+* **Fixed permission catalogue** (16 permissions, a `u32` bitset): `organization.users.read`,
+  `organization.users.manage`, `organization.admin.promote`, `organization.permissions.manage`,
+  `connection.read`, `connection.manage`, `schema.read`, `query.execute.read`, `query.execute.write`,
+  `data.update`, `data.bulk_update`, `production.write`, `audit.read`, `platform.organization.create`,
+  `platform.organization.read`, `platform.audit.read_all`. No custom roles or permission builder.
+* Role permissions:
+
+| Role | Permissions |
+|---|---|
+| PLATFORM_SUPER_ADMIN | `platform.organization.create`, `platform.organization.read`, `platform.audit.read_all`, and nothing inside any organization |
+| ORGANIZATION_ADMIN | `organization.users.read/manage`, `organization.admin.promote`, `organization.permissions.manage`, `connection.read/manage`, `audit.read` (own organization) |
+| DEVELOPER | none by default; capabilities come only from bundles |
+
+* **Developer bundles** (several per developer): `DATABASE_READ` (connection.read, schema.read,
+  query.execute.read), `DATABASE_WRITE` (adds query.execute.write, data.update), `BULK_UPDATE`
+  (data.bulk_update), `PRODUCTION_WRITE` (production.write).
+* **Scopes**: organization, project, environment, connection. Effective permissions at a resource are the
+  union of the role's permissions and grants at the resource's exact ancestors (`HashMap<Scope, PermissionSet>`).
+  Scopes are identified by UUID, so a grant on one project never matches a sibling. Any organization other
+  than the principal's own yields the empty set.
+* **Production writes**: write permissions on a resource marked production additionally require `production.write`.
+* Until projects, environments and connections exist, grants are accepted at organization scope only
+  (`422 scope_not_available` otherwise).
+* Authorization is enforced inside the use cases (`organizations::*`, `audit::*Scope`), not only in routes.
+  The frontend's visibility rules are never a security boundary.
+* Organization Admins cannot grant `PLATFORM_SUPER_ADMIN` (not assignable; also blocked by a database trigger).
+  The **last active Organization Admin** cannot be suspended or revoked. Admin changes lock the organization row,
+  so concurrent requests cannot both remove an admin (tested).
 
 ---
 
@@ -238,15 +320,51 @@ classDiagram
 
 ---
 
-## 7. Audit
+## 7. Audit (implemented in Phase 2)
 
-* Append-only `audit_event` table in the platform DB: actor, org/project/env/connection, action, target,
-  statement fingerprint, approved/affected row counts, outcome, timing, request id. Runtime role gets
-  `INSERT, SELECT` only (no `UPDATE/DELETE`).
-* The audit record is written in the same platform transaction that records the operation's state change;
-  a mutating use case cannot complete without it.
-* SQL text storage: full SQL text vs fingerprint + redacted literals: **APPROVAL REQUIRED** (D-10).
-* Retention/export policy: **APPROVAL REQUIRED** (D-11).
+Two event categories, both **append-only** (the runtime role has `INSERT, SELECT` only; `UPDATE`, `DELETE`
+and `TRUNCATE` are revoked; triggers additionally reject them for every role, including the owner), with **metadata only**.
+
+**A. Security and administration events** (`audit_security_events`): login success/failure, TOTP enrollment,
+verification and reset, session created/expired/revoked, user created/activated/suspended/reinstated/revoked,
+organization created, admin promotion, grants and revocations, IP allowlist changes, bootstrap,
+temporary-password reissue. Later phases add connection registration and credential rotation (never values).
+Each row: stream (organization, or the platform stream for events without one), per-stream `seq`, actor,
+action, outcome, target, source IP, request id, time, bounded `details` (typed, non-secret keys; ≤ 12 entries, strings ≤ 128 chars, ≤ 2 KiB enforced by a CHECK),
+`prev_digest` and `digest`.
+
+**B. Database activity events** (`audit_database_activity`, contract only in Phase 2, written by later
+connector phases): one compact row per **completed operation** with actor, organization, project,
+environment, connection, category (`database.schema.viewed`, `database.query.read_executed`,
+`database.query.write_executed`, `database.data.updated`, `database.data.bulk_updated`,
+`database.connection.tested`, `database.connection.disconnected`), operation type, result, duration,
+affected-row count, source IP, request id, time. **Never** SQL text, parameters, results or records; never
+one event per row.
+
+**Integrity without a global lock.**
+* Security events: an independent SHA-256 hash chain per organization stream. Appending locks only that
+  stream's head row (`audit_stream_heads … FOR UPDATE`) inside the business transaction, hashes the canonical
+  encoding of each event together with the previous digest, and inserts all events of the transaction
+  in one `UNNEST` statement. Different organizations never contend; nothing is recomputed.
+* Activity events (higher volume): each insert stores its own canonical digest only (no lock, no chain).
+  `stacknerve-admin audit-checkpoint` periodically folds settled events (by ingest sequence, per
+  organization under an advisory transaction lock) into chained checkpoints
+  (`audit_activity_checkpoints`: ingest range, event count, digest over the event digests, previous checkpoint digest).
+* `stacknerve-admin audit-verify` recomputes every chain and checkpoint and reports the first broken link.
+* **Limitation**: a local hash chain detects edits by anyone who cannot rewrite the whole chain. A privileged
+  database attacker (owner or superuser) can rewrite history and recompute digests. Production integrity
+  needs **signed checkpoints anchored outside the database** (e.g. KMS-signed heads exported to WORM
+  storage). This is **APPROVAL REQUIRED** (D-16); no blockchain.
+* Mutating use cases write their audit events in the **same transaction** as the change, so a change cannot
+  commit without its durable audit record.
+
+**Reading.** `audit::OrganizationAuditScope` (ORGANIZATION_ADMIN, own organization; `READ ONLY`
+transaction with RLS on that organization) and `audit::PlatformAuditScope` (PLATFORM_SUPER_ADMIN with
+`platform.audit.read_all`; read-only; RLS opens the audit tables only, and nothing else becomes visible).
+Developers have no audit access by default. Keyset pagination on `(occurred_at, id)` with opaque cursors,
+time-range and action/outcome/category filters, indexes per stream and per organization/time, page ≤ 100.
+
+**Retention**: not defined; must be configured per decision D-11 (no default is invented).
 
 ---
 
@@ -279,9 +397,9 @@ classDiagram
 * HTTP errors: RFC 9457 `application/problem+json` with stable `code`. Internal details are logged, never returned.
   Panics in handlers are caught, logged and mapped to 500.
 * REST + JSON, resource paths scoped by hierarchy (`/orgs/{org_id}/projects/{project_id}/…`), cursor pagination,
-  `Idempotency-Key` for mutating bulk operations. Versioning strategy: **APPROVAL REQUIRED** (D-13).
+  `Idempotency-Key` (required, 8–128 chars) on sensitive creations: organizations, members, grants. Product API under `/api/v1` (D-13, adopted in Phase 2). Request-body validation errors return `422` with field `errors`; unknown query parameters are rejected.
 * Contract: `api/openapi.yaml` is canonical and updated in the same change as the endpoint.
-* Every request bounded: 30 s request timeout, 64 KiB body limit in Phase 1 (raised per-route when needed).
+* Every request bounded: 30 s request timeout, 64 KiB body limit (raised per-route when needed); `Cache-Control: no-store` on every `/api/v1` response.
 
 ---
 
@@ -289,12 +407,14 @@ classDiagram
 
 | Threat | Control |
 |---|---|
-| Cross-tenant data access | mandatory org scope in all queries; RLS (D-07); per-connection pools |
+| Cross-tenant data access / IDOR | org id from the session in every query (404 across organizations); RLS with transaction-local context; no general cross-tenant scope; per-connection pools (future) |
 | Credential theft from platform DB | envelope encryption, KEK outside DB, secrets never logged/returned |
-| Session theft / fixation | random 256-bit tokens, hash-only storage, HttpOnly+Secure+SameSite cookies, 120-min cap, revocation |
-| Brute force | Argon2id, throttling, TOTP with replay protection |
+| Session theft / fixation / CSRF | new random 256-bit token only after password + TOTP (never reused from the client), hash-only storage, HttpOnly + SameSite=Strict (+ Secure, `__Host-` outside local), CSRF header token, 120-min absolute + 30-min idle, 3-session cap, immediate revocation |
+| Brute force / enumeration / replay | Argon2id, per-username and per-IP throttling, generic 401s with dummy-hash timing, 5 attempts per flow, TOTP step replay protection, one-time recovery codes, single-use temporary passwords |
 | Destructive SQL by mistake | read-only default, preview + approval + row-count guard, audit with before-images |
-| Privilege escalation in StackNerve | RBAC in application layer, least-privileged platform roles (`sn_app` has no DDL) |
+| Privilege escalation in StackNerve | fixed roles + bundles evaluated in use cases; Super Admin not assignable (application + trigger); last-admin guard; Super Admin has no permission inside organizations; least-privileged `sn_app` (no DDL, no audit UPDATE/DELETE, no bootstrap table) |
+| Audit tampering | append-only privileges + triggers, per-stream hash chains, checkpoints, `audit-verify`; external anchoring for production (D-16) |
+| Source-IP spoofing | TCP peer address only; forwarded headers only from `TRUSTED_PROXIES` |
 | Migration tampering | migration history in `stacknerve_migrations`, not readable by runtime role |
 | Prompt/data leakage to AI | metadata-only default, opt-in for data, audit of AI requests |
 | SQL injection into platform DB | parameterized SQLx queries only; identifiers validated at config load |
@@ -312,20 +432,25 @@ classDiagram
 * Each binary loads only its own database secret (`ConfigProfile::Api` → runtime role;
   `ConfigProfile::Migrator` → migration role).
 * No secrets in code, Cargo files or logs. `SecretString` redacts `Debug`.
+* Phase 2 adds (API profile only): `SECRETS_ENCRYPTION_KEY` (base64, 32 bytes; required; encrypts TOTP
+  secrets; production will move to the key provider of D-08) and `TRUSTED_PROXIES` (IPs/CIDRs, default empty).
+  Tests use `DATABASE_TEST_NAME` from the same `/.env` (a separate local database, so tests never touch
+  development data). Session cookies are `Secure` with the `__Host-` prefix whenever `APP_ENV` is not `local`.
 * Variable reference: see README "Environment variables".
 
 ---
 
 ## 13. Testing strategy
 
-| Level | What | Phase 1 status |
+| Level | What | Status |
 |---|---|---|
-| Unit | config validation, pool/connect options, error mapping, (later) RBAC evaluation, TOTP | implemented |
+| Unit | config, pool options, error mapping, permission evaluation, TOTP (RFC 6238 vectors), Argon2id, secret box, tokens, IP resolution, cursors, input validation | implemented (49) |
 | HTTP | router via `tower::ServiceExt::oneshot`, graceful shutdown over real TCP | implemented |
-| Platform DB integration | connectivity, migrations idempotency, least privilege, auth failure classification | implemented, `#[ignore]` (needs local DB) |
+| Platform DB integration | connectivity, migration idempotency, least privilege, auth failure classification | implemented (5), `#[ignore]` (needs local DB) |
+| Phase 2 integration (`tests/phase2.rs`) | full HTTP flows against the test database with a manual clock: bootstrap, login, TOTP replay, temporary credentials, session limits and expiry, IP allowlists, isolation, admin lifecycle, grants, audit authorization/redaction/tamper detection/pagination, query-count regression, audit write benchmark | implemented (17), `#[ignore]` (needs local DB) |
 | Target-DB connector integration | PostgreSQL adapter against disposable databases | future |
-| Security tests | tenant isolation, authorization matrix, secret redaction | future (per feature) |
-| Performance | measured on real bottlenecks only (query paging, schema discovery on large catalogs) | future |
+| Security tests | tenant isolation, authorization matrix, secret redaction | Phase 2: in `tests/phase2.rs`; later features add their own |
+| Performance | statement counts per request independent of data size; audit write throughput benchmark | Phase 2: implemented; later: query paging, schema discovery |
 
 Tests never require another dotenv file; DB tests read the same `/.env`.
 
@@ -346,15 +471,23 @@ Tests never require another dotenv file; DB tests read the same `/.env`.
 
 ---
 
-## 15. Phase 1 implementation map
+## 15. Implementation map (Phases 1–2)
 
 | Responsibility | File |
 |---|---|
 | Bootstrap wiring | `src/app.rs`, `src/bin/stacknerve-api.rs`, `src/bin/stacknerve-migrate.rs` |
 | Configuration | `src/config.rs` |
-| HTTP server, middleware | `src/http/mod.rs`, `src/http/health.rs` |
+| HTTP server, middleware, extractors | `src/http/mod.rs`, `src/http/health.rs`, `src/http/extract.rs` |
+| HTTP: authentication, administration, audit | `src/http/auth.rs`, `src/http/admin.rs` |
+| Identity (login, enrollment, sessions, throttling, bootstrap) | `src/identity/` |
+| Organizations (registry, members, grants, allowlists, idempotency) | `src/organizations/` |
+| Roles, permissions, bundles, evaluation | `src/authorization.rs` |
+| Audit (chain, activity, checkpoints, reads) | `src/audit/` |
+| Cryptography (Argon2id, AES-GCM, TOTP, tokens) | `src/security/` |
+| Client IP, clock | `src/net.rs`, `src/clock.rs` |
+| Operator CLI (bootstrap, audit verify/checkpoint) | `src/bin/stacknerve-admin.rs` |
 | Application state | `src/state.rs` |
-| Platform database | `src/db.rs`, `migrations/`, `sqlx.toml`, `db/bootstrap/local-bootstrap.sql` |
+| Platform database, RLS scopes | `src/db.rs`, `migrations/`, `build.rs`, `sqlx.toml`, `db/bootstrap/local-bootstrap.sql` |
 | Errors | `src/error.rs` |
 | Diagnostics | `src/telemetry.rs`, `src/shutdown.rs` |
 | API contract | `api/openapi.yaml` |
@@ -380,6 +513,24 @@ Tests never require another dotenv file; DB tests read the same `/.env`.
 | A-11 | Platform database separate from all customer databases |
 | A-12 | Phase 1 endpoints: `/health/live`, `/health/ready` only |
 
+### Approved (from the Phase 2 brief)
+
+| ID | Decision |
+|---|---|
+| A-13 | Exactly three roles: PLATFORM_SUPER_ADMIN, ORGANIZATION_ADMIN (multiple; no Owner), DEVELOPER (supersedes the D-06 recommendation) |
+| A-14 | Fixed permission catalogue and predefined bundles, several bundles per developer; no custom roles or permission builder (resolves D-06) |
+| A-15 | Grant scopes: organization, project, environment, database connection, with no sibling leakage |
+| A-16 | Username-only login; password then TOTP; Argon2id with OWASP minimum parameters (resolves D-01) |
+| A-17 | Server-side sessions in HttpOnly SameSite cookies with CSRF protection (resolves D-02) |
+| A-18 | 120 min absolute, 30 min idle, max 3 sessions; a 4th revokes the oldest (resolves D-03, D-04) |
+| A-19 | One-time recovery codes plus audited administrator TOTP reset (resolves D-05) |
+| A-20 | PostgreSQL RLS as an additional isolation layer; dedicated `PlatformAuditScope`; no general cross-tenant access (resolves D-07) |
+| A-21 | No email delivery: random temporary password shown once to the creating administrator; single-use, time-limited |
+| A-22 | Super Admin bootstrap only via a local command; no registration endpoint |
+| A-23 | Per-user IP allowlists; forwarded headers only from trusted proxies |
+| A-24 | Two audit categories (security/admin, database activity), metadata only, append-only, per-organization hash chains, cursor pagination; retention not invented |
+| A-25 | Product API under `/api/v1`, RFC 9457 errors, cursor pagination, idempotency for sensitive mutations (resolves D-13) |
+
 ### Implementation decisions taken in Phase 1 (within approved scope; reversible)
 
 | ID | Decision | Rationale |
@@ -393,22 +544,31 @@ Tests never require another dotenv file; DB tests read the same `/.env`.
 | I-07 | Local dev uses existing native PostgreSQL; Docker not required | avoids a second server (per brief) |
 | I-08 | Local database `stack_nerve_development` (user's existing, empty DB), ownership left with `postgres`; pre-existing roles `sn_app`/`sn_migrator` reused with reset passwords | brief mentioned `stacknerve_dev`; user directed the existing database and approved both choices |
 
+### Implementation decisions taken in Phase 2 (within approved scope; reversible)
+
+| ID | Decision | Rationale |
+|---|---|---|
+| I-09 | Temporary passwords: 20 characters from a 56-symbol unambiguous alphabet (~116 bits), valid 24 h, consumed on first successful use | long enough to type, short enough to limit exposure; the TTL is a constant, easy to change |
+| I-10 | Flow tokens: login 5 min, onboarding/MFA enrollment 15 min, 5 failed codes per flow | bounds online guessing of 6-digit codes per flow (throttling bounds it across flows) |
+| I-11 | Throttling: 10 failures / username, 100 / source IP, per 15 min, stored in PostgreSQL | shared across API instances without new infrastructure |
+| I-12 | Password policy: 12–128 characters, must not contain the username; no composition rules | NIST SP 800-63B guidance; breached-password screening can be added later |
+| I-13 | TOTP secrets encrypted with AES-256-GCM using `SECRETS_ENCRYPTION_KEY` from `/.env`, key version stored | KMS integration is D-08; rotation path exists via the key version |
+| I-14 | Until projects/environments/connections exist, grants are accepted only at organization scope (`422 scope_not_available`) | the evaluator supports all scopes; refusing ids that cannot be validated avoids dangling grants |
+| I-15 | Organization identifier: unique `slug` (2–63 chars, lowercase letters, digits, hyphens) in addition to the UUID | human-readable, stable identifier for administrators |
+| I-16 | Idempotency: `Idempotency-Key` required on organization, member and grant creation; a replay returns `409` with the original `resource_id`, never the one-time password again | temporary credentials must be shown exactly once |
+| I-17 | Database activity checkpoints run from `stacknerve-admin audit-checkpoint` (no background scheduler yet) | no scheduler infrastructure in local development; the API needs no extra task |
+| I-18 | Integration tests use a separate local database (`DATABASE_TEST_NAME`, `stack_nerve_test`) created by the same bootstrap script | tests create organizations/users and must not pollute development data |
+
 ### Open questions: **APPROVAL REQUIRED**
 
 | ID | Question | Alternatives | Recommendation |
 |---|---|---|---|
-| D-01 | Password hashing parameters | Argon2id (OWASP params) / bcrypt / scrypt | Argon2id, m=19 MiB, t=2, p=1 |
-| D-02 | Session transport | HttpOnly cookie / bearer token | Cookie (HttpOnly, Secure, SameSite=Strict) + CSRF token for a browser UI |
-| D-03 | Concurrent sessions per user | unlimited / limited / single | Limit to 3; oldest revoked |
-| D-04 | Idle timeout within 120-min cap | none / 30 min / 15 min | 30 min idle, 120 min absolute |
-| D-05 | TOTP recovery | recovery codes / admin reset only / both | Both: 10 one-time codes + admin reset with audit |
-| D-06 | Roles | fixed catalogue / custom per org | Fixed catalogue first (Owner, Admin, Operator, Analyst, Viewer); custom later |
-| D-07 | Tenant isolation defense in depth | app-level scope only / plus PostgreSQL RLS | Plus RLS on tenant tables |
 | D-08 | Production key management | env-provided KEK / cloud KMS / HashiCorp Vault | Cloud KMS (provider per hosting decision D-14); local file key for dev |
 | D-09 | Approval policy for writes | self-approve / second approver per environment | Configurable per environment; production defaults to second approver |
 | D-10 | SQL text in audit | full text / fingerprint + redacted literals | Fingerprint + redacted literals by default; full text opt-in per org |
 | D-11 | Audit retention | fixed / per-org configurable | 1 year default, per-org configurable, export API |
 | D-12 | AI provider and data policy | hosted API / self-hosted model | Hosted API behind trait; metadata-only default; per-org opt-in |
-| D-13 | API versioning | URL prefix `/v1` / header | URL prefix `/api/v1` for product endpoints (health stays unversioned) |
 | D-14 | Deployment target | containers on Kubernetes / VM + systemd / PaaS | Container image; orchestrator chosen with ops team |
 | D-15 | Target-DB network reachability | direct from API / per-customer relay agent | Direct first; agent considered with future infra-agent work |
+| D-16 | Production audit anchoring | none (local chains only) / signed checkpoints exported to WORM storage / external transparency log | KMS-signed checkpoint heads exported periodically to WORM object storage (with D-08/D-14) |
+| D-17 | Recovery-code login behaviour | sign in only / sign in and force TOTP re-enrollment | Currently sign in only (code consumed, audited); decide whether to force re-enrollment |
