@@ -21,7 +21,7 @@ use crate::net::parse_network;
 use crate::security::secret_box::SecretBox;
 
 const DEFAULT_APP_HOST: &str = "127.0.0.1";
-const DEFAULT_APP_PORT: u16 = 8080;
+const DEFAULT_APP_PORT: u16 = 9999;
 const DEFAULT_DATABASE_PORT: u16 = 5432;
 const DEFAULT_POOL_MAX_CONNECTIONS: u32 = 10;
 const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 3_000;
@@ -495,7 +495,7 @@ mod tests {
     fn minimal_valid_configuration_uses_safe_defaults() {
         let config = load(ConfigProfile::Api, &base()).unwrap();
         assert_eq!(config.environment, AppEnvironment::Local);
-        assert_eq!(config.server.socket_addr().to_string(), "127.0.0.1:8080");
+        assert_eq!(config.server.socket_addr().to_string(), "127.0.0.1:9999");
         assert_eq!(config.database.port, 5432);
         assert_eq!(config.database.ssl_mode, DatabaseSslMode::Prefer);
         assert_eq!(config.database.pool_max_connections, 10);

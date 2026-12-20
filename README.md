@@ -95,7 +95,7 @@ reported at once; each binary loads only the database password it needs.
 |---|---|---|---|
 | `APP_ENV` | yes | | `local`, `development`, `staging`, `production` |
 | `APP_HOST` | no | `127.0.0.1` | IP address; must be loopback when `APP_ENV=local` |
-| `APP_PORT` | no | `8080` | 1–65535 |
+| `APP_PORT` | no | `9999` | 1–65535 |
 | `DATABASE_HOST` | yes | | |
 | `DATABASE_PORT` | no | `5432` | 1–65535 |
 | `DATABASE_NAME` | yes | | lowercase identifier |
@@ -116,7 +116,7 @@ Local example (fill in the two passwords yourself):
 ```dotenv
 APP_ENV=local
 APP_HOST=127.0.0.1
-APP_PORT=8080
+APP_PORT=9999
 DATABASE_HOST=localhost
 DATABASE_PORT=5432
 DATABASE_NAME=stack_nerve_development
@@ -178,7 +178,7 @@ The same flow activates every account: the Super Admin and every user an adminis
 (each gets a one-time temporary password). `$api` keeps cookies between calls.
 
 ```powershell
-$base = "http://127.0.0.1:8080/api/v1"
+$base = "http://127.0.0.1:9999/api/v1"
 $api  = New-Object Microsoft.PowerShell.Commands.WebRequestSession
 function Send-Json($Method, $Path, $Body, $Headers = @{}) {
   Invoke-RestMethod -Method $Method -Uri "$base$Path" -WebSession $api -Headers $Headers `
@@ -274,8 +274,8 @@ $env:DATABASE_NAME = "stack_nerve_test"; cargo run --bin stacknerve-migrate; Rem
 In a second terminal while the API runs (`curl.exe` ships with Windows; `-i` shows status and headers):
 
 ```powershell
-curl.exe -i http://127.0.0.1:8080/health/live
-curl.exe -i http://127.0.0.1:8080/health/ready
+curl.exe -i http://127.0.0.1:9999/health/live
+curl.exe -i http://127.0.0.1:9999/health/ready
 ```
 
 Expected: `200 {"status":"ok"}` and `200 {"status":"ready","checks":{"database":"up"}}`
@@ -284,8 +284,8 @@ Expected: `200 {"status":"ok"}` and `200 {"status":"ready","checks":{"database":
 PowerShell-native alternative (status code only for 503, because `Invoke-WebRequest` throws on non-2xx):
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8080/health/live
-Invoke-RestMethod http://127.0.0.1:8080/health/ready
+Invoke-RestMethod http://127.0.0.1:9999/health/live
+Invoke-RestMethod http://127.0.0.1:9999/health/ready
 ```
 
 ---
@@ -335,7 +335,7 @@ go to stdout.
 | log `kind="database_missing"` | incorrect `DATABASE_NAME` or bootstrap not run | `psql -U postgres -c "\l"`; fix `DATABASE_NAME` or run bootstrap. There is no `DATABASE_URL`: connection settings are the separate `DATABASE_*` variables |
 | log `kind="permission_denied"` | role lacks grants | re-run the bootstrap script (idempotent) as superuser |
 | log `kind="tls"` | TLS mode not supported by server or CA not trusted | locally use `DATABASE_SSL_MODE=prefer`; remote: set `DATABASE_SSL_ROOT_CERT` |
-| `failed to bind 127.0.0.1:8080 ... (os error 10048)` | port already in use | `Get-NetTCPConnection -LocalPort 8080 -State Listen` then stop that process, or change `APP_PORT` |
+| `failed to bind 127.0.0.1:9999 ... (os error 10048)` | port already in use | `Get-NetTCPConnection -LocalPort 9999 -State Listen` then stop that process, or change `APP_PORT` |
 | `stacknerve-migrate` fails with `expected search_path ... "stacknerve"` | bootstrap not applied to this database | run the bootstrap script, then migrate again |
 | `stacknerve-migrate` fails with `permission denied` or `lock timeout` | wrong role in `DATABASE_MIGRATOR_USER`, or another session holds locks | use `sn_migrator`; find blockers via `pg_stat_activity` as superuser |
 | `/health/ready` returns 503 | database unreachable/auth failure/timeout | look for the `readiness check failed` WARN line; its `kind=` field names the cause |

@@ -20,7 +20,7 @@ info:
       returns `409` with `code: idempotent_request_already_processed` and the created
       `resource_id`; one-time secrets (temporary passwords) are never replayed.
 servers:
-  - url: http://127.0.0.1:8080
+  - url: http://127.0.0.1:9999
     description: Local development
 tags:
   - name: health
