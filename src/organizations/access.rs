@@ -103,7 +103,8 @@ pub async fn list_grants(
     rows.iter().map(grant_from_row).collect()
 }
 
-/// Requested scope: only `organization` exists until projects/environments/connections do.
+/// Requested scope. Organization scope may omit the id; other scopes name a project,
+/// environment or registered connection of the caller's organization.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestedScope {
     pub kind: ScopeType,
@@ -121,21 +122,26 @@ pub async fn create_grant(
 ) -> Result<Grant, ApiError> {
     let organization: Uuid =
         require_org_permission(principal, Permission::OrganizationPermissionsManage)?;
-    if scope.kind != ScopeType::Organization {
-        return Err(ApiError::ScopeNotAvailable);
-    }
-    if scope.id.is_some_and(|id| id != organization) {
-        return Err(ApiError::validation(
-            "scope.id",
-            "must be omitted or equal the caller's organization",
-        ));
-    }
+    let scope_id: Uuid = match scope.kind {
+        ScopeType::Organization => {
+            if scope.id.is_some_and(|id| id != organization) {
+                return Err(ApiError::validation(
+                    "scope.id",
+                    "must be omitted or equal the caller's organization",
+                ));
+            }
+            organization
+        }
+        _ => scope
+            .id
+            .ok_or_else(|| ApiError::validation("scope.id", "required for this scope type"))?,
+    };
     let request: [u8; 32] = fingerprint(&[
         b"create_grant",
         user_id.as_bytes(),
         bundle.as_str().as_bytes(),
         scope.kind.as_str().as_bytes(),
-        organization.as_bytes(),
+        scope_id.as_bytes(),
     ]);
     let now: OffsetDateTime = state.clock.now();
     let grant_id: Uuid = Uuid::now_v7();
@@ -151,6 +157,27 @@ pub async fn create_grant(
             "member_not_eligible",
             "Member is not eligible for this action",
         ));
+    }
+    if scope.kind != ScopeType::Organization {
+        // The scope must exist in this organization (RLS and the explicit filter both apply).
+        let table: &str = match scope.kind {
+            ScopeType::Project => "projects",
+            ScopeType::Environment => "environments",
+            _ => "database_connections",
+        };
+        let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1 AND organization_id = $2)"
+        )))
+        .bind(scope_id)
+        .bind(organization)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(ApiError::validation(
+                "scope.id",
+                "no such resource in this organization",
+            ));
+        }
     }
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM permission_grants WHERE user_id = $1")
@@ -172,7 +199,7 @@ pub async fn create_grant(
     .bind(user_id)
     .bind(bundle.as_str())
     .bind(scope.kind.as_str())
-    .bind(organization)
+    .bind(scope_id)
     .bind(now)
     .bind(principal.user_id)
     .fetch_one(&mut *tx)
@@ -194,6 +221,7 @@ pub async fn create_grant(
             Details::new()
                 .text("bundle", bundle.as_str())
                 .text("scope_type", scope.kind.as_str())
+                .text("scope_id", &scope_id.to_string())
                 .text("user_id", &user_id.to_string()),
         ),
     )

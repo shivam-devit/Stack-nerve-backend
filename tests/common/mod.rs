@@ -8,7 +8,7 @@ use stacknerve::db::{self, PoolPurpose};
 use std::sync::Arc;
 
 use stacknerve::clock::SystemClock;
-use stacknerve::config::SecurityConfig;
+use stacknerve::config::{ConnectorConfig, SecurityConfig};
 use stacknerve::state::AppState;
 
 /// A database config pointing at a port where nothing listens.
@@ -46,5 +46,8 @@ pub fn test_security() -> SecurityConfig {
         encryption_key: SecretString::from("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
         trusted_proxies: Vec::new(),
         cookie_secure: false,
+        connectors: ConnectorConfig::with_key(SecretString::from(
+            "HyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4=",
+        )),
     }
 }

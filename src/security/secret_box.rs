@@ -86,6 +86,16 @@ impl SecretBox {
         if key_version != KEY_VERSION {
             return Err(SecretBoxError::KeyVersion(key_version));
         }
+        self.decrypt(ciphertext, nonce, aad)
+    }
+
+    /// Decrypt without a key-version check (the caller selected this key by version).
+    pub fn decrypt(
+        &self,
+        ciphertext: &[u8],
+        nonce: &[u8],
+        aad: &[u8],
+    ) -> Result<SecretSlice<u8>, SecretBoxError> {
         let nonce: [u8; 12] = nonce.try_into().map_err(|_| SecretBoxError::Decrypt)?;
         let plaintext: Vec<u8> = self
             .cipher

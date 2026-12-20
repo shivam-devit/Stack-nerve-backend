@@ -1,7 +1,7 @@
 # StackNerve Backend Architecture
 
-Status: **Phase 2** (foundation, identity, organization administration, fixed RBAC and audit implemented; database features designed, not implemented).
-Scope source: StackNerve Phase 1 and Phase 2 briefs. Items marked **APPROVAL REQUIRED** are recommendations, not decisions.
+Status: **Phase 3** (foundation, identity, organization administration, fixed RBAC, audit, PostgreSQL connector, schema intelligence and safe data operations implemented; SQL workbench, AI and monitoring designed, not implemented).
+Scope source: StackNerve Phase 1, Phase 2 and Phase 3 briefs. Items marked **APPROVAL REQUIRED** are recommendations, not decisions.
 
 ---
 
@@ -73,14 +73,15 @@ flowchart TB
 |---|---|---|
 | `config`, `telemetry`, `http`, `db`, `error`, `app` | **Phase 1 (implemented)**: bootstrap, config, server, platform pool, diagnostics | contain product logic |
 | `identity` | **Phase 2 (implemented)**: credentials, TOTP, recovery codes, auth flows, sessions, throttling, Super Admin bootstrap | evaluate permissions |
-| `organizations` | **Phase 2 (implemented)**: organization registry (platform), members, grants, IP allowlists. Projects/environments later | access target DBs |
+| `organizations` | **Phase 2 (implemented)**: organization registry (platform), members, grants (all four scopes since Phase 3), IP allowlists | access target DBs |
 | `authorization` | **Phase 2 (implemented)**: fixed roles, permission catalogue, bundles, in-memory evaluation | perform I/O |
 | `security`, `net`, `clock` | **Phase 2 (implemented)**: Argon2id, AES-256-GCM secret box, TOTP, tokens; client-IP resolution; time source | contain product rules |
-| `connections` | connection registry, encrypted credentials, rotation, pool registry, global budgets | expose raw credentials outside the module |
-| `connectors` | `DatabaseConnector` trait + capability traits; `postgres` adapter | know about orgs/users/RBAC |
-| `explorer` | schema/relationship discovery, metadata caching | run user SQL |
+| `projects` | **Phase 3 (implemented)**: projects and environments (production flag) | access target DBs |
+| `connections` | **Phase 3 (implemented)**: endpoints, credential profiles and versions, logical databases, connection registry, rotation, target resolution and authorization | expose raw credentials outside the module |
+| `connectors` | **Phase 3 (implemented)**: capability contracts, `CapabilitySet`, pool registry with global budget; `postgres` adapter (catalog, records, mutations) | know about orgs/users/RBAC |
+| `schema`, `catalog` | **Phase 3 (implemented)**: metadata model, relationship graph, drift; snapshots, cache, tables, graph and drift use cases | run user SQL |
+| `data` | **Phase 3 (implemented)**: Record Explorer; previewed, approved, per-target transactional updates and bulk operations | run without audit record |
 | `workbench` | workspaces/tabs, query execution, cancellation, result paging | bypass authorization or audit |
-| `dataops` | previewed, approved, transactional updates & bulk operations | run without audit record |
 | `assist` | AI prompt construction, redaction, suggestion lifecycle | execute SQL itself |
 | `audit` | append-only operation history | be skipped by any mutating use case |
 
@@ -244,79 +245,190 @@ request (`403 ip_not_allowed`). An administrator cannot save an allowlist that e
 
 ---
 
-## 6. Connector architecture (target databases)
+## 6. Connector architecture (implemented in Phase 3: PostgreSQL)
+
+### 6.0 Connection model
 
 ```mermaid
-classDiagram
-    class DatabaseConnector {
-      <<trait>>
-      +engine() Engine
-      +capabilities() CapabilitySet
-      +test_connection(cfg) Result
-    }
-    class SchemaIntrospection { <<trait>> +list_schemas() +describe_tables() +relationships() }
-    class QueryExecution { <<trait>> +execute(stmt, limits) +cancel(handle) }
-    class TransactionalDml { <<trait>> +preview(change) +apply_in_tx(changes) }
-    class PerformanceMetrics { <<trait future>> }
-    DatabaseConnector <|.. PostgresConnector
-    SchemaIntrospection <|.. PostgresConnector
-    QueryExecution <|.. PostgresConnector
-    TransactionalDml <|.. PostgresConnector
+erDiagram
+    ORGANIZATION ||--o{ PROJECT : has
+    PROJECT ||--o{ ENVIRONMENT : has
+    ORGANIZATION ||--o{ DATABASE_ENDPOINT : registers
+    DATABASE_ENDPOINT ||--o{ CREDENTIAL_PROFILE : "authenticates with"
+    CREDENTIAL_PROFILE ||--|{ CREDENTIAL_VERSION : "rotates through"
+    DATABASE_ENDPOINT ||--o{ LOGICAL_DATABASE : hosts
+    ENVIRONMENT ||--o{ DATABASE_CONNECTION : "assigned to"
+    LOGICAL_DATABASE ||--o{ DATABASE_CONNECTION : targets
+    CREDENTIAL_PROFILE ||--o{ DATABASE_CONNECTION : "used by"
+    DATABASE_CONNECTION ||--o{ SCHEMA_SNAPSHOT : "versioned metadata"
 ```
 
-* `DatabaseConnector` is the minimal common trait; features are **capability traits**. The registry returns
-  `Option<&dyn Capability>`, so UI/API can disable unsupported features per engine.
-* PostgreSQL adapter uses SQLx (runtime queries, never compile-time macros against customer schemas).
-* Engine-specific SQL lives only in the adapter. Application modules never build engine SQL.
+* **Database Endpoint**: engine, host, port and TLS mode. **Credential Profile**: a username plus
+  append-only, encrypted **credential versions**. **Logical Database**: one database name on an endpoint.
+  **Registered Database Connection**: environment assignment, logical database, credential profile and
+  access mode (`read_only` or `read_write`), with status `active` or `disabled`.
+* One endpoint may host many logical databases and many credential profiles; a profile can be reused
+  by several connections; each environment can use its own profile. Composite foreign keys force every
+  connection's environment, logical database and profile into the same organization, and the logical
+  database and profile onto the same endpoint.
+* Every connection is permissioned (grant scope `connection`), audited (activity events carry project,
+  environment and connection) and pooled independently.
 
-### 6.1 Credentials and encryption
+### 6.1 Capability-based connectors
 
-* Envelope encryption: each secret encrypted with a random data key (AES-256-GCM, AAD = connection id +
-  org id + version); data key wrapped by a key-encryption key from a **KeyProvider** trait
-  (local file key in development; cloud KMS/Vault in production: **APPROVAL REQUIRED**, D-08).
-* Plaintext exists only in memory while opening connections; wrapped in `secrecy::SecretString`
-  (redacted `Debug`, zeroized on drop). Never logged, never returned by any API.
-* Rotation: new credential version written, pools drained and recreated, old version retained for audit
-  then destroyed. KEK rotation re-wraps data keys without touching ciphertexts.
-* Recommended: customers register least-privileged roles; StackNerve warns when a connection uses a superuser.
+`src/connectors/mod.rs` defines the engine-neutral contracts, and `src/connectors/postgres/` the
+PostgreSQL adapter. Each engine advertises a `CapabilitySet` (a `u16` bitset):
 
-### 6.2 Pool lifecycle and global budgets
+| Capability | PostgreSQL | Notes |
+|---|---|---|
+| connection_test, database_discovery, schema_discovery, relationship_discovery | yes | traits `ConnectionTester`, `DatabaseDiscovery`, `SchemaDiscovery` |
+| record_browse, data_modification, transactions | yes | keyset paging; one transaction per target |
+| query_execution, cancellation | no | SQL workbench, not in Phase 3 scope |
+| monitoring | no | Phase 4/5 |
 
-* One lazily-created pool per (connection, credential version), held in a `PoolRegistry`
-  (`HashMap<ConnectionId, PoolEntry>` behind an async `RwLock`).
-* Bounds: per-pool max (default small, e.g. 5), **global connection budget** across all target pools
-  enforced with a `tokio::sync::Semaphore`; idle pools evicted (LRU + idle timeout); acquire timeout always set.
-* Platform pool is separate and bounded by `DATABASE_POOL_MAX_CONNECTIONS` (implemented in Phase 1).
-* Each target session sets `application_name='stacknerve'`, `statement_timeout`, `idle_in_transaction_session_timeout`.
+* Use cases call `require_capability` before using a feature, so an engine without it gets
+  `409 capability_not_supported` and never a partial implementation.
+* The relational schema model (`schema::model`) is one variant of `SnapshotDocument` (tagged `model`).
+  A document-database adapter (MongoDB, deferred) adds its own variant, with collections, indexes,
+  validators, sampled field profiles and references kept distinct from relational foreign keys. It
+  does not have to implement relational keys.
+* Engine SQL lives only in the adapter. Identifiers are always quoted (`quote_ident`). Values are bound
+  as text parameters and cast server-side to the catalog type (`$n::text::<type>`), and those types
+  come from the live catalog, never from request input.
 
-### 6.3 Schema discovery and relationships
+### 6.2 Credentials and encryption
 
-* Set-based catalog queries (`pg_catalog`), one query per object class per schema, never per table (no N+1).
-* Produces a metadata graph: tables, columns, types, PK, FK (incl. composite), indexes, row estimates.
-  PK/FK dependency inspection = graph traversal in memory (`HashMap<TableId, Vec<Edge>>`).
-* Cached per connection with explicit refresh and TTL; cache keyed by connection + credential version.
+* `KeyProvider` trait (`src/security/keys.rs`) with `seal` and `open`. The local implementation uses
+  AES-256-GCM with `CONNECTOR_CREDENTIALS_KEY` from `/.env` and records the key version with each
+  ciphertext. The AAD binds the domain, credential profile and version, so ciphertexts cannot be moved
+  between rows. A KMS or Vault provider is D-08.
+* Plaintext exists only while a connection is being opened, inside `secrecy` types (redacted `Debug`,
+  zeroized on drop). The `ConnectTarget` debug output redacts the password, the error mapper drops
+  driver messages, and no API returns secrets.
+* Rotation verifies the new password against one of the profile's databases first
+  (`409 credential_verification_failed`). It then appends version n+1, makes it current, and drains
+  every pool built on the old version. Credential versions are append-only (UPDATE and DELETE are
+  revoked from non-owner roles).
 
-### 6.4 Query execution and cancellation
+### 6.3 Pool registry and global budget
 
-* Each tab executes on a dedicated pooled connection for the duration of a query.
-* Limits: server-side `statement_timeout`, row cap and byte cap on results; results streamed and paged,
-  never fully buffered without bound.
-* Cancellation: store backend PID at start; cancel via `pg_cancel_backend(pid)` on a separate connection,
-  plus client-side future drop. Cancellation is authorized (only the owner or an admin).
-* Read vs write classification: statements run in a `READ ONLY` transaction unless the user holds the
-  write permission and explicitly requests write mode. Classification is a guard, not the security boundary;
-  the security boundary is the target DB role's privileges plus RBAC.
+* `PoolRegistry` (`src/connectors/pools.rs`) is a `DashMap` keyed by (connection id, credential
+  version, settings digest). It is sharded, so there is no global lock.
+* `CONNECTOR_POOL_GLOBAL_MAX` permits sit in a `tokio::sync::Semaphore`, and each pool reserves
+  `CONNECTOR_POOL_MAX_PER_CONNECTION` of them. When the budget is exhausted, the least recently used pool is
+  evicted; if none can be evicted, the request gets `503 connector_capacity_exhausted`.
+* Pools are created lazily (connection tests use a one-shot connection) and closed on rotation,
+  connection change or shutdown.
+* Each customer session sets `application_name=stacknerve-connector`, `statement_timeout`
+  (`CONNECTOR_STATEMENT_TIMEOUT_MS`), `lock_timeout=5s` and `idle_in_transaction_session_timeout=15s`.
+  Connecting is bounded by `CONNECTOR_CONNECT_TIMEOUT_MS`.
 
-### 6.5 Safe updates, bulk operations, transactions
+### 6.4 Schema discovery, snapshots and cache
 
-* Every mutation is **previewed** (affected-row count via the same predicate inside a transaction that is
-  rolled back, or `EXPLAIN`), then **approved**, then applied in a single transaction with
-  `SET LOCAL statement_timeout` and an expected-row-count guard: if affected rows ≠ approved count, rollback.
-* Bulk operations are batched (set-based `UPDATE … FROM (VALUES …)`), bounded batch size, one transaction
-  per operation by default; partial-commit batching only with explicit user choice.
-* Primary key required for row-level edits; tables without PK are read-only in the editor.
-* Before-images of changed rows are captured into audit (size-capped) to support manual reversal.
-* Approval workflow (self-approval vs second approver, per environment): **APPROVAL REQUIRED** (D-09).
+* Discovery runs five set-based `pg_catalog` queries (relations, columns, keys and foreign keys,
+  indexes, check and exclusion constraints) in one `REPEATABLE READ READ ONLY` transaction, so the
+  catalog view is consistent. There are no per-table queries. Relation ids are bound as an
+  `int8[]`, at most 5,000 tables are captured, and `truncated` records anything beyond that.
+  Assembling the result uses `HashMap<oid, index>` lookups and runs on the blocking thread pool for
+  large catalogs.
+* A **versioned snapshot** per connection holds engine and version, logical database, capture time,
+  tables, columns and types, PK/unique/FK keys (composite included), indexes, constraints and counts,
+  plus a **SHA-256 digest** of the canonical structure. Planner row estimates are excluded from the
+  digest, so `ANALYZE` alone never creates a new version. A refresh with an unchanged digest returns
+  the existing version (`200`). Refreshes of one connection are serialized with a row lock.
+* The **cache** (`SnapshotCache`, `DashMap`, at most 256 entries) holds the parsed schema and its
+  relationship graph. On every read a cheap stamp query checks the latest snapshot id plus the count
+  and newest timestamp of configured relationships, so a new snapshot or relationship invalidates the
+  entry on that same request. There is no TTL guesswork.
+* Writes never rely on the cache: preview and execution re-read the live table metadata and compare
+  its digest (§6.7).
+
+### 6.5 Relationship graph
+
+* `RelationshipGraph` (`src/schema/graph.rs`) has nodes in a `Vec<TableRef>`, a
+  `HashMap<TableRef, usize>` index, an edge list, and outgoing and incoming adjacency lists
+  (`Vec<Vec<usize>>`).
+* Edges come in three kinds: **verified** (native foreign keys, composite included), **configured**
+  (validated against the latest snapshot by an administrator) and **inferred** (from the
+  `<name>_id` naming convention, with a confidence of 0.8 when types match and 0.4 otherwise).
+  Inference is never used for write safety.
+* Traversal is a breadth-first search bounded by depth (≤ 4) and node count (≤ 200), with a
+  `HashSet`/visited map. It returns a `truncated` flag and per-node `expandable` flags for lazy
+  expansion. Cycles are detected with a three-colour DFS.
+* Every traversal and record lookup first authorizes the connection, and lookups cap dependent counts
+  at 1,000.
+
+### 6.6 Drift and compatibility
+
+* `drift::compare(baseline, target, accepted)` reports missing or extra tables and columns, type,
+  nullability and default changes, PK, unique and FK differences, index differences and constraint
+  differences. Each difference has a stable key, a severity (`info`, `warning` or `breaking`) and an
+  `accepted` flag. Output is bounded to 1,000 differences; the summary still counts all of them.
+* Administrators can **accept** intentional variations (stored per baseline, target and difference
+  key, with a reason, and audited). A target is `compatible` when no unaccepted breaking difference
+  remains.
+* Multi-connection drift (≤ 20 targets) loads snapshots concurrently and compares them in parallel on
+  the blocking pool. Customer schemas are never modified.
+
+### 6.7 Record Explorer and the safe update pipeline
+
+**Record Explorer**
+
+* Reads run in `READ ONLY` transactions with keyset pagination on the identity columns: the primary
+  key, else a NOT NULL unique key. Tables without one fall back to `ctid` paging, which is
+  read-only, and views have no paging.
+* Pages are capped at 200 rows and 4 MiB.
+* A lookup returns the row, its parents and its capped dependent counts in a single `UNION ALL`
+  statement.
+
+**Safe updates**
+
+Every mutation goes through **Inspect → Validate → Preview → Approve → Execute → Verify → Audit**:
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant API as StackNerve
+    participant P as Platform DB
+    participant T as Target DB (per tenant)
+    U->>API: preview (record or bulk)
+    API->>API: authorize every target (permission, production.write)
+    API->>T: live table metadata (read-only), digest == snapshot?
+    API->>T: count pending rows (read-only, capped)
+    API->>P: operation + encrypted spec + per-target expected rows (status previewed)
+    U->>API: approve(preview_digest)
+    API->>P: approved (bound to the digest, 15 min validity)
+    U->>API: execute (Idempotency-Key)
+    API->>P: claim ready/failed targets -> executing (durable intent)
+    par bounded concurrency, one transaction per target
+        API->>T: BEGIN; re-check table digest; lock+count = expected?; UPDATE; affected = expected?; 0 pending?; COMMIT
+    end
+    API->>P: per-target results (set-based) + one activity event per target
+```
+
+* The *pending* predicate is `conditions AND NOT (assignments already hold)`, so a retry never
+  re-applies a change that already landed. For single records, the previewed values of the changed
+  columns are added as conditions (**optimistic concurrency**). A concurrent change makes the target
+  `not_applied`, never a silent overwrite.
+* Statuses:
+  * **Target:** `ready`, `blocked`, `executing`, `succeeded`, `failed` (retryable), `not_applied`
+    (needs a new preview) or `uncertain` (the commit outcome is unknown).
+  * **Operation:** `completed`, `partially_completed`, `failed` or `needs_reconciliation`.
+* **Reconciliation** re-counts pending rows read-only. Zero means `succeeded`, the expected count means
+  `not_applied`, and anything else needs manual review.
+* Succeeded targets are never replayed. There is **no distributed transaction**: every target commits
+  or rolls back on its own.
+* **Primary-key changes** must be acknowledged explicitly and come with a warning recommending
+  immutable technical identifiers. They are blocked while a RESTRICT or NO ACTION dependent row exists;
+  ON UPDATE CASCADE dependents are reported as a warning. Bulk updates cannot change identity columns.
+* **Bulk updates** need a filter (no unfiltered updates) and accept 1–50 targets and at most
+  `max_rows_per_target` rows (default 1,000, maximum 10,000).
+* **Blocked targets:** each target is authorized independently and checked against the baseline
+  target's column types. It is blocked when the connection is read-only, has no snapshot, has stale
+  metadata, has an incompatible schema or matches too many rows.
+* Previews and executions run through a `JoinSet` with a `Semaphore` (`CONNECTOR_BULK_CONCURRENCY`).
+* **SQL parsing is not a security boundary.** The target role's privileges, application
+  authorization and the parameterized statement builder are.
 
 ---
 
@@ -476,7 +588,7 @@ Tests never require another dotenv file; DB tests read the same `/.env`.
 
 ---
 
-## 15. Implementation map (Phases 1–2)
+## 15. Implementation map (Phases 1–3)
 
 | Responsibility | File |
 |---|---|
@@ -496,6 +608,15 @@ Tests never require another dotenv file; DB tests read the same `/.env`.
 | Errors | `src/error.rs` |
 | Diagnostics | `src/telemetry.rs`, `src/shutdown.rs` |
 | API contract | `api/openapi.yaml` |
+| Projects and environments | `src/projects.rs` |
+| Endpoints, credential profiles, logical databases, connections, resolution and authorization | `src/connections/` |
+| Connector contracts, capabilities, pool registry; PostgreSQL adapter (catalog, records, mutations) | `src/connectors/`, `src/connectors/postgres/` |
+| Key provider (credential and operation-spec encryption) | `src/security/keys.rs` |
+| Schema model, relationship graph, drift | `src/schema/` |
+| Snapshots, cache, tables, graph, drift and relationship use cases | `src/catalog/` |
+| Record Explorer and safe data operations | `src/data/` |
+| HTTP: Phase 3 handlers | `src/http/connectors.rs` |
+| Customer test fixtures (synthetic) | `db/fixtures/` |
 
 ---
 
@@ -560,22 +681,50 @@ Tests never require another dotenv file; DB tests read the same `/.env`.
 | I-11 | Throttling: 10 failures / username, 100 / source IP, per 15 min, stored in PostgreSQL | shared across API instances without new infrastructure |
 | I-12 | Password policy: 12–128 characters, must not contain the username; no composition rules | NIST SP 800-63B guidance; breached-password screening can be added later |
 | I-13 | TOTP secrets encrypted with AES-256-GCM using `SECRETS_ENCRYPTION_KEY` from `/.env`, key version stored | KMS integration is D-08; rotation path exists via the key version |
-| I-14 | Until projects/environments/connections exist, grants are accepted only at organization scope (`422 scope_not_available`) | the evaluator supports all scopes; refusing ids that cannot be validated avoids dangling grants |
+| I-14 | ~~Until projects/environments/connections exist, grants are accepted only at organization scope~~ Superseded in Phase 3: project, environment and connection scopes are accepted when the resource exists in the caller's organization | the evaluator supports all scopes; refusing ids that cannot be validated avoids dangling grants |
 | I-15 | Organization identifier: unique `slug` (2–63 chars, lowercase letters, digits, hyphens) in addition to the UUID | human-readable, stable identifier for administrators |
 | I-16 | Idempotency: `Idempotency-Key` required on organization, member and grant creation; a replay returns `409` with the original `resource_id`, never the one-time password again | temporary credentials must be shown exactly once |
 | I-17 | Database activity checkpoints run from `stacknerve-admin audit-checkpoint` (no background scheduler yet) | no scheduler infrastructure in local development; the API needs no extra task |
 | I-18 | Integration tests use a separate local database (`DATABASE_TEST_NAME`, `stack_nerve_test`) created by the same bootstrap script | tests create organizations/users and must not pollute development data |
+
+### Approved (from the Phase 3 brief and session decisions)
+
+| ID | Decision |
+|---|---|
+| A-28 | Connection model: Database Endpoint, Credential Profile (versioned), Logical Database, Registered Connection, Environment Assignment, Connection Pool |
+| A-29 | Capability-based connectors; engines implement only what they support; document databases are not forced into relational keys |
+| A-30 | PostgreSQL only in Phase 3; the MongoDB connector is deferred (user decision 2026-12-20: no MongoDB test server) and the snapshot document model leaves room for it |
+| A-31 | Credentials encrypted at rest behind a `KeyProvider`; never returned or logged; rotation drains affected pools |
+| A-32 | Versioned schema snapshots with a digest; cached with explicit invalidation; writes verify live metadata |
+| A-33 | Mutations follow Inspect → Validate → Preview → Approve → Execute → Verify → Audit; no distributed transaction across databases; no blind replay of succeeded targets |
+| A-34 | Database audit stores compact metadata only: no SQL text, parameters, result rows or record values (resolves D-10) |
+
+### Implementation decisions taken in Phase 3 (within approved scope; reversible)
+
+| ID | Decision | Rationale |
+|---|---|---|
+| I-19 | Organization Admins hold `connection.read`/`connection.manage` from the role but no schema/data permissions; they grant themselves bundles explicitly (audited) | keeps the approved fixed role catalogue unchanged and makes data access an explicit, audited decision (see D-19) |
+| I-20 | Global customer-connection budget (default 32) with per-pool reservation (default 4) and LRU eviction of idle pools; `503 connector_capacity_exhausted` when exhausted | bounds total sockets regardless of how many connections are registered |
+| I-21 | Snapshot digest excludes planner estimates; unchanged refresh returns the existing version | `ANALYZE` must not create versions or block writes |
+| I-22 | Snapshots capture at most 5,000 tables per connection (`truncated` flag) | bounded memory and response sizes; raise when a real catalog needs it |
+| I-23 | Previews are valid 15 minutes; approval must echo the preview digest; any participant with write permission on every target may approve, including the creator (see D-09) | binds approval to exactly what was previewed |
+| I-24 | Change specifications (they contain customer values) are encrypted at rest with the key provider; operation views never echo values | records only counts and statuses in the platform |
+| I-25 | Bulk updates require a filter, 1–50 targets, ≤ 10,000 rows per target (default 1,000), and cannot change identity columns | bounded blast radius; identity changes need the single-record path with dependency checks |
+| I-26 | Inferred relationships (`<x>_id` naming) are shown with confidence but never used for write safety; administrators can accept them as configured relationships | avoids treating guesses as constraints |
+| I-27 | Customer test fixtures: role `sn_fixture_app` (SELECT/UPDATE only) and databases `sn_fixture_tenant_a/b/c` and `sn_fixture_bench` created by `db/fixtures/customer-fixtures.sql`; password `FIXTURE_DATABASE_PASSWORD` in `/.env` | synthetic, isolated data; never production credentials |
 
 ### Open questions: **APPROVAL REQUIRED**
 
 | ID | Question | Alternatives | Recommendation |
 |---|---|---|---|
 | D-08 | Production key management | env-provided KEK / cloud KMS / HashiCorp Vault | Cloud KMS (provider per hosting decision D-14); local file key for dev |
-| D-09 | Approval policy for writes | self-approve / second approver per environment | Configurable per environment; production defaults to second approver |
-| D-10 | SQL text in audit | full text / fingerprint + redacted literals | Fingerprint + redacted literals by default; full text opt-in per org |
+| D-09 | Approval policy for writes | self-approve / second approver per environment | Configurable per environment; production defaults to second approver. **Currently implemented: self-approval allowed (I-23)** |
 | D-11 | Audit retention | fixed / per-org configurable | 1 year default, per-org configurable, export API |
 | D-12 | AI provider and data policy | hosted API / self-hosted model | Hosted API behind trait; metadata-only default; per-org opt-in |
 | D-14 | Deployment target | containers on Kubernetes / VM + systemd / PaaS | Container image; orchestrator chosen with ops team |
 | D-15 | Target-DB network reachability | direct from API / per-customer relay agent | Direct first; agent considered with future infra-agent work |
 | D-16 | Production audit anchoring | none (local chains only) / signed checkpoints exported to WORM storage / external transparency log | KMS-signed checkpoint heads exported periodically to WORM object storage (with D-08/D-14) |
 | D-17 | Recovery-code login behaviour | sign in only / sign in and force TOTP re-enrollment | Currently sign in only (code consumed, audited); decide whether to force re-enrollment |
+| D-18 | Endpoint host restrictions (SSRF) | any host / per-organization allowlist / deny private and loopback ranges outside `local` | Deny loopback, link-local and platform-database hosts outside `APP_ENV=local`; per-organization allowlist for private ranges. **Currently any hostname or IP is accepted** |
+| D-19 | Organization Admin data access | explicit self-grant (current, I-19) / implicit schema.read for admins / implicit read and write | Keep explicit grants; optionally add implicit `schema.read` for admins |
+| D-20 | MongoDB connector timing and test environment | Docker container / managed test cluster / defer | Defer until a test server is available (A-30); the model is ready for a document variant |

@@ -113,10 +113,20 @@ pub async fn run_api(config: Config) -> Result<(), StartupError> {
             "X-Forwarded-For accepted only from configured trusted proxies"
         );
     }
+    let pools = Arc::clone(&state.pools);
+    tracing::info!(
+        global_max_connections = security.connectors.global_max_connections,
+        per_connection_max = security.connectors.per_connection_max,
+        statement_timeout_ms = security.connectors.statement_timeout.as_millis() as u64,
+        bulk_concurrency = state.bulk_concurrency,
+        "customer database connector limits"
+    );
     let result: io::Result<()> =
         http::serve(listener, http::router(state), shutdown::signal()).await;
 
-    tracing::info!("HTTP server stopped; closing database pool");
+    tracing::info!("HTTP server stopped; closing customer database pools");
+    pools.close_all().await;
+    tracing::info!("closing platform database pool");
     pool.close().await;
     tracing::info!("shutdown complete");
 

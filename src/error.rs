@@ -9,6 +9,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::audit::AuditForbidden;
+use crate::connectors::ConnectorError;
 
 const PROBLEM_JSON: &str = "application/problem+json";
 
@@ -54,12 +55,13 @@ pub enum ApiError {
     IdempotencyKeyRequired,
     #[error("validation failed")]
     Validation(Vec<FieldError>),
-    #[error("scope not available")]
-    ScopeNotAvailable,
     #[error("too many attempts")]
     TooManyAttempts { retry_after_secs: u64 },
     #[error("service unavailable")]
     ServiceUnavailable,
+    /// A customer database (connector) failure: classified, never the server's message.
+    #[error("connector: {0}")]
+    Connector(ConnectorError),
     /// Unexpected failure. The inner message is logged, never returned to the client.
     #[error("internal error: {0}")]
     Internal(String),
@@ -119,11 +121,6 @@ impl ApiError {
                 "validation_failed",
                 "Validation failed",
             ),
-            Self::ScopeNotAvailable => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "scope_not_available",
-                "Scope type not available yet",
-            ),
             Self::TooManyAttempts { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
@@ -134,6 +131,33 @@ impl ApiError {
                 "service_unavailable",
                 "Service unavailable",
             ),
+            Self::Connector(e) => match e {
+                ConnectorError::CapacityExhausted => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    e.code(),
+                    "Customer database connection capacity exhausted; retry shortly",
+                ),
+                ConnectorError::InvalidValue => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    e.code(),
+                    "The database rejected a value",
+                ),
+                ConnectorError::ConstraintViolation => (
+                    StatusCode::CONFLICT,
+                    e.code(),
+                    "The database rejected the change (constraint violation)",
+                ),
+                ConnectorError::Internal(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    e.code(),
+                    "Connector error",
+                ),
+                _ => (
+                    StatusCode::BAD_GATEWAY,
+                    e.code(),
+                    "Customer database request failed",
+                ),
+            },
             Self::Internal(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -153,6 +177,12 @@ impl From<sqlx::Error> for ApiError {
                 crate::db::DatabaseError::describe(&error)
             )),
         }
+    }
+}
+
+impl From<ConnectorError> for ApiError {
+    fn from(error: ConnectorError) -> Self {
+        Self::Connector(error)
     }
 }
 
@@ -184,6 +214,9 @@ impl IntoResponse for ApiError {
             }
             Self::ServiceUnavailable => {
                 tracing::warn!("request failed: platform database unavailable")
+            }
+            Self::Connector(e) => {
+                tracing::warn!(code = e.code(), error = %e, "customer database request failed")
             }
             _ => {}
         }

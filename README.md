@@ -2,10 +2,17 @@
 
 Rust modular-monolith backend for StackNerve, a multi-organization database management platform.
 
-**Current state: Phase 2.** Phase 1 foundation (configuration, platform database, explicit migrations, health
-endpoints, diagnostic logging) plus identity (username + password + TOTP, temporary-password onboarding,
-server-side sessions), organization administration, fixed RBAC and tamper-evident audit.
-Customer database connections, schema explorer, SQL workbench and AI features are not implemented yet.
+**Current state: Phase 3.** Implemented so far:
+
+* Phase 1 foundation: configuration, platform database, explicit migrations, health endpoints,
+  diagnostic logging.
+* Phase 2: identity (username + password + TOTP, temporary-password onboarding, server-side sessions),
+  organization administration, fixed RBAC and tamper-evident audit.
+* Phase 3: projects and environments, PostgreSQL customer connections with encrypted and rotating
+  credentials, versioned schema snapshots, a relationship graph, drift comparison, the Record Explorer,
+  and previewed, approved and audited single-record and multi-tenant bulk updates.
+
+The SQL workbench, AI features, monitoring and the MongoDB connector are not implemented yet.
 
 * Architecture and decision register: [`docs/backend-architecture.md`](docs/backend-architecture.md)
 * API contract: [`api/openapi.yaml`](api/openapi.yaml)
@@ -109,7 +116,9 @@ reported at once; each binary loads only the database password it needs.
 | `LOG_LEVEL` | no | `info` | tracing filter, e.g. `info,sqlx=warn` or `debug` |
 | `SECRETS_ENCRYPTION_KEY` | yes for API | | base64 of 32 random bytes; encrypts TOTP secrets. Changing it makes enrolled authenticators unusable |
 | `TRUSTED_PROXIES` | no | empty | comma-separated IPs/CIDRs whose `X-Forwarded-For` is trusted; leave empty locally |
-| `DATABASE_TEST_NAME` | for Phase 2 tests | | separate local database used only by `tests/phase2.rs` |
+| `DATABASE_TEST_NAME` | for integration tests | | separate local database used only by `tests/phase2.rs` and `tests/phase3.rs` |
+| `CONNECTOR_CREDENTIALS_KEY` | yes for API | | base64 of 32 random bytes; encrypts customer database credentials (Phase 3). Generate like `SECRETS_ENCRYPTION_KEY`, but use a different value |
+| `CONNECTOR_*` limits, `FIXTURE_DATABASE_PASSWORD` | no | | see §5A.4 |
 
 Local example (fill in the two passwords yourself):
 
@@ -132,6 +141,7 @@ LOG_LEVEL=info,sqlx=warn
 SECRETS_ENCRYPTION_KEY=
 TRUSTED_PROXIES=
 DATABASE_TEST_NAME=stack_nerve_test
+CONNECTOR_CREDENTIALS_KEY=
 ```
 
 Generate `SECRETS_ENCRYPTION_KEY` once (prints a new random key; paste it into `.env`, never commit it):
@@ -248,15 +258,23 @@ cargo run --bin stacknerve-admin -- audit-checkpoint      # fold settled databas
 ### 5.5 Postman collection
 
 [`api/postman/StackNerve.postman_collection.json`](api/postman/StackNerve.postman_collection.json) covers every
-Phase 2 endpoint (53 requests, 97 assertions). It runs health, Super Admin activation and sign-in,
+Phase 2 and Phase 3 endpoint (118 requests, 210 assertions). It runs health, Super Admin activation and sign-in,
 organization creation, initial-admin reissue, Organization Admin activation and administration, audit with
 labels and cursor pagination, the negative cases (generic 401, CSRF 403, role 403, 409 conflicts), and
-session revocation. TOTP codes are computed in pre-request scripts from the secret captured during
+session revocation. Phase 3 adds folders 5 and 6:
+
+* projects, environments, an endpoint, credentials and rotation, connections;
+* snapshots, tables, graph, relationships and drift;
+* records and lookups;
+* single-record and multi-tenant bulk updates, with validation, CSRF, unknown-tenant 404,
+  digest-mismatch, idempotency and replay failures;
+* Super Admin isolation from customer data. TOTP codes are computed in pre-request scripts from the secret captured during
 enrollment. The session cookie stays in the cookie jar, and the CSRF token is captured from the sign-in response.
 
 The collection file holds no credentials. In Postman: **Import** the file, then set these collection
 variables' *current values*: `baseUrl`, `superAdminUsername`, `superAdminTemporaryPassword` (a
-never-activated Super Admin) and `newPassword`. Then run the collection in folder order. Each run creates
+never-activated Super Admin), `newPassword` and `fixturePassword` (the `FIXTURE_DATABASE_PASSWORD`
+value; folder 5 needs the fixtures from §5A.1). Then run the collection in folder order. Each run creates
 one organization, its admin and one developer, so run it against a database where that is acceptable.
 
 Command-line run with newman (uses Node.js; the values are typed at the prompt and not stored):
@@ -265,7 +283,8 @@ Command-line run with newman (uses Node.js; the values are typed at the prompt a
 $u = Read-Host "Super Admin username"; $t = Read-Host "Temporary password" -AsSecureString; $p = Read-Host "New permanent password" -AsSecureString
 $plain = { param($s) [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) }
 npx --yes newman@6 run api\postman\StackNerve.postman_collection.json --env-var "superAdminUsername=$u" `
-  --env-var "superAdminTemporaryPassword=$(& $plain $t)" --env-var "newPassword=$(& $plain $p)"
+  --env-var "superAdminTemporaryPassword=$(& $plain $t)" --env-var "newPassword=$(& $plain $p)" `
+  --env-var "fixturePassword=$((Select-String -Path .env -Pattern '^FIXTURE_DATABASE_PASSWORD=(.*)$').Matches[0].Groups[1].Value)"
 ```
 
 **Postman MCP server (optional).** With it, Claude Code can work with your Postman workspace. Create a
@@ -280,6 +299,111 @@ claude mcp list
 
 ---
 
+## 5A. Phase 3: customer databases, schema intelligence and safe data operations
+
+StackNerve connects to **customer** PostgreSQL databases through registered connections. The objects are
+the project, its environments (one can be marked production), the database endpoint (host, port, TLS),
+credential profiles (stored encrypted, never returned), logical databases and connections. After that
+come schema snapshots, tables, the relationship graph, drift, the Record Explorer and previewed,
+approved and audited updates. See `docs/backend-architecture.md` §6 for the design.
+
+### 5A.1 Local customer fixtures (synthetic test data)
+
+Phase 3 tests and the Postman collection use **synthetic** customer databases on the same local PostgreSQL
+server. They never use real customer or production credentials. The script creates only:
+
+* role `sn_fixture_app`, which has SELECT and UPDATE only;
+* the owner role `sn_fixture_owner`;
+* databases `sn_fixture_tenant_a`, `sn_fixture_tenant_b` and `sn_fixture_tenant_c`. A and C are
+  identical; B drifts on purpose;
+* database `sn_fixture_bench`, with 2,000 tables and 1,999 foreign keys.
+
+It never drops anything and is safe to re-run.
+
+1. Put a random password for the fixture role in `.env` (once):
+
+```powershell
+$k = New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($k)
+Add-Content -Encoding utf8 .env ("FIXTURE_DATABASE_PASSWORD=" + ([Convert]::ToBase64String($k) -replace '[+/=]', 'x'))
+```
+
+2. Create the fixtures as `postgres`. psql prompts for the `postgres` password:
+
+```powershell
+$fx = (Select-String -Path .env -Pattern '^FIXTURE_DATABASE_PASSWORD=(.*)$').Matches[0].Groups[1].Value
+& "C:\Program Files\PostgreSQL\18\bin\psql.exe" -h localhost -p 5432 -U postgres -d postgres -v "fixture_password=$fx" -f db\fixtures\customer-fixtures.sql
+```
+
+3. Apply the Phase 3 migration to the development and test databases:
+
+```powershell
+cargo run --bin stacknerve-migrate
+$env:DATABASE_NAME = "stack_nerve_test"; cargo run --bin stacknerve-migrate; Remove-Item Env:DATABASE_NAME
+```
+
+### 5A.2 Access model
+
+* The Organization Admin role holds `connection.read` and `connection.manage`. That covers projects,
+  environments, endpoints, credentials, connections, rotation, relationships and drift acceptance. It
+  does **not** include reading schemas or data. An admin who needs data access grants itself a bundle,
+  and the grant is audited.
+* Developers need bundles at organization, project, environment or connection scope:
+  * `DATABASE_READ`: schema and records;
+  * `DATABASE_WRITE`: single-record updates;
+  * `BULK_UPDATE`: multi-database updates;
+  * `PRODUCTION_WRITE`: required in addition for writes to production environments.
+* A connection the caller cannot read answers `404`. The Platform Super Admin has no customer-database
+  access.
+
+### 5A.3 Example (PowerShell, after signing in as an Organization Admin as in §5.2: `$api`, `$base`, `$csrf`)
+
+```powershell
+function Invoke-Sn($method, $path, $body, [switch]$idem) {
+  $headers = $csrf.Clone(); if ($idem) { $headers["Idempotency-Key"] = [guid]::NewGuid().ToString() }
+  $json = if ($body) { $body | ConvertTo-Json -Depth 10 } else { $null }
+  Invoke-RestMethod -Method $method -Uri "$base$path" -WebSession $api -Headers $headers -ContentType "application/json" -Body $json
+}
+# Data access for the admin itself (explicit, audited); $adminId = (Invoke-Sn GET "/auth/session").user.id
+Invoke-Sn POST "/organization/members/$adminId/grants" @{ bundle = "DATABASE_WRITE"; scope = @{ type = "organization" } } -idem
+# Project, environment, endpoint, credential, logical database, connection
+$proj = Invoke-Sn POST "/projects" @{ slug = "shop"; name = "Shop" } -idem
+$env1 = Invoke-Sn POST "/projects/$($proj.id)/environments" @{ slug = "staging"; name = "Staging" } -idem
+$ep   = Invoke-Sn POST "/database-endpoints" @{ name = "Local"; engine = "postgresql"; host = "localhost"; port = 5432; tls_mode = "prefer" } -idem
+$pw   = Read-Host "Database password for sn_fixture_app" -AsSecureString
+$prof = Invoke-Sn POST "/database-endpoints/$($ep.id)/credential-profiles" @{ name = "app"; username = "sn_fixture_app"; password = [Net.NetworkCredential]::new("", $pw).Password } -idem
+$db   = Invoke-Sn POST "/database-endpoints/$($ep.id)/databases" @{ database_name = "sn_fixture_tenant_a" } -idem
+$conn = Invoke-Sn POST "/connections" @{ name = "tenant A"; environment_id = $env1.id; logical_database_id = $db.id; credential_profile_id = $prof.id; access_mode = "read_write" } -idem
+Invoke-Sn POST "/connections/$($conn.id)/test"
+# Schema snapshot, tables, relationship graph
+Invoke-Sn POST "/connections/$($conn.id)/snapshots"
+Invoke-Sn GET  "/connections/$($conn.id)/tables?schema=shop&limit=50"
+Invoke-Sn GET  "/connections/$($conn.id)/graph?schema=shop&table=customers&depth=2"
+# Records and a safe single-record update: preview -> approve -> execute
+Invoke-Sn GET  "/connections/$($conn.id)/tables/shop/customers/records?limit=20"
+$op = Invoke-Sn POST "/connections/$($conn.id)/tables/shop/customers/record-updates" @{ key = @{ id = 3 }; changes = @{ note = "checked" } }
+$op.summary
+Invoke-Sn POST "/data-operations/$($op.id)/approve" @{ preview_digest = $op.preview_digest }
+(Invoke-Sn POST "/data-operations/$($op.id)/execute" -idem).targets
+```
+
+A multi-tenant bulk update uses `POST /api/v1/data-operations/bulk-updates` with `connection_ids`, an
+optional `baseline_connection_id`, `table`, a non-empty `filter` (`eq`, `in`, `is_null`, `is_not_null`),
+`changes` and `max_rows_per_target`. Approval and execution work the same way. Every target is reported
+separately: `succeeded`, `failed` (retry with a new `Idempotency-Key`), `not_applied` (preview again)
+or `uncertain` (`POST /api/v1/data-operations/{id}/reconcile`).
+
+### 5A.4 Optional connector limits (`.env`)
+
+| Variable | Default | Range | Meaning |
+|---|---|---|---|
+| `CONNECTOR_CREDENTIALS_KEY` | (required for API) | base64 of 32 bytes | encrypts customer credentials and stored change specifications; separate from `SECRETS_ENCRYPTION_KEY` |
+| `CONNECTOR_POOL_GLOBAL_MAX` | `32` | 1–1000 | customer connections across all pools (per API process) |
+| `CONNECTOR_POOL_MAX_PER_CONNECTION` | `4` | 1–32 | connections per registered-connection pool |
+| `CONNECTOR_STATEMENT_TIMEOUT_MS` | `15000` | 500–25000 | server-side statement timeout on customer sessions |
+| `CONNECTOR_CONNECT_TIMEOUT_MS` | `5000` | 500–20000 | connect and pool-acquire timeout |
+| `CONNECTOR_BULK_CONCURRENCY` | CPU cores, max 8 | 1–64 | targets inspected or executed concurrently |
+| `FIXTURE_DATABASE_PASSWORD` | (tests only) | | password of the synthetic `sn_fixture_app` role |
+
 ## 6. Quality checks
 
 ```powershell
@@ -289,6 +413,7 @@ cargo test                                                    # unit + HTTP test
 cargo test --test database -- --ignored --test-threads=1      # Phase 1 PostgreSQL tests (development database)
 cargo test --test phase2 -- --ignored --test-threads=1        # Phase 2 tests (test database, see below)
 cargo test --test phase2 -- --ignored --nocapture audit_write_benchmark   # prints audit throughput
+cargo test --test phase3 -- --ignored --test-threads=1 --nocapture         # Phase 3 tests (test database + fixtures, §5A.1)
 ```
 
 The Phase 2 tests create organizations and users, so they use a separate database `DATABASE_TEST_NAME`

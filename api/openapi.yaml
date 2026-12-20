@@ -1,19 +1,24 @@
 openapi: 3.1.0
 info:
   title: StackNerve API
-  version: 0.2.0
+  version: 0.3.0
   description: |
     Canonical API contract for the StackNerve backend.
 
     * Phase 1: health probes.
     * Phase 2: authentication (username + password + TOTP), onboarding, sessions,
       organization administration, fixed-permission RBAC and audit listing.
+    * Phase 3: projects and environments, PostgreSQL database endpoints, encrypted
+      credential profiles with rotation, registered connections, versioned schema
+      snapshots, relationship graph, drift comparison, Record Explorer and safe data
+      operations (preview → approve → execute → verify → audit), single-record and
+      multi-tenant bulk updates.
 
     Conventions:
     * Product endpoints live under `/api/v1`. Health probes are unversioned.
     * Errors use RFC 9457 problem details (`application/problem+json`) with a stable `code`.
     * Authenticated requests carry the HttpOnly session cookie. Every unsafe method
-      (POST, PUT, DELETE) on a session-authenticated endpoint also requires the
+      (POST, PUT, PATCH, DELETE) on a session-authenticated endpoint also requires the
       `X-CSRF-Token` header returned at login.
     * Lists use keyset (cursor) pagination: pass `next_cursor` back as `cursor`.
     * Sensitive creations require an `Idempotency-Key` header. Re-sending a completed key
@@ -31,6 +36,16 @@ tags:
   - name: organization
     description: The caller's own organization (organization derived from the session).
   - name: audit
+  - name: projects
+    description: Projects and environments (an environment may be marked production).
+  - name: connections
+    description: Database endpoints, credential profiles, logical databases and registered connections.
+  - name: schema
+    description: Versioned schema snapshots, relationship graph and drift.
+  - name: records
+    description: Read-only Record Explorer.
+  - name: data-operations
+    description: Safe, audited single-record and multi-tenant bulk updates.
 security:
   - sessionCookie: []
 paths:
@@ -638,8 +653,9 @@ paths:
       operationId: createMemberGrant
       summary: Grant a fixed permission bundle at a scope
       description: |
-        Requires `organization.permissions.manage`. Until projects, environments and database
-        connections exist, only `organization` scope is accepted (`422 scope_not_available`).
+        Requires `organization.permissions.manage`. `project`, `environment` and `connection`
+        scopes must name a resource of the caller's organization (`422` on `scope.id` otherwise).
+        A grant at one scope never reaches sibling resources.
       security: [ { sessionCookie: [], csrfHeader: [] } ]
       parameters:
         - $ref: "#/components/parameters/UserId"
@@ -716,6 +732,640 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
 
+  # ------------------------------------------------------------------ Phase 3
+  /api/v1/projects:
+    get:
+      tags: [projects]
+      operationId: listProjects
+      summary: Projects of the caller's organization
+      responses:
+        "200":
+          description: Projects (at most 500).
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/Project" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [projects]
+      operationId: createProject
+      summary: Create a project (connection.manage)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateProjectRequest" }
+      responses:
+        "201": { description: Created., content: { application/json: { schema: { $ref: "#/components/schemas/Project" } } } }
+        "428": { $ref: "#/components/responses/IdempotencyKeyRequired" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/projects/{project_id}/environments:
+    parameters: [ { $ref: "#/components/parameters/ProjectId" } ]
+    get:
+      tags: [projects]
+      operationId: listEnvironments
+      summary: Environments of a project
+      responses:
+        "200":
+          description: Environments (at most 50).
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/Environment" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [projects]
+      operationId: createEnvironment
+      summary: Create an environment (connection.manage). `is_production` makes writes require production.write.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateEnvironmentRequest" }
+      responses:
+        "201": { description: Created., content: { application/json: { schema: { $ref: "#/components/schemas/Environment" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/database-endpoints:
+    get:
+      tags: [connections]
+      operationId: listDatabaseEndpoints
+      summary: Database endpoints (host/port/engine/TLS) of the organization (connection.manage)
+      responses:
+        "200":
+          description: Endpoints.
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/DatabaseEndpoint" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [connections]
+      operationId: createDatabaseEndpoint
+      summary: Register a database endpoint (connection.manage). Only `postgresql` is implemented.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateDatabaseEndpointRequest" }
+      responses:
+        "201": { description: Registered., content: { application/json: { schema: { $ref: "#/components/schemas/DatabaseEndpoint" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/database-endpoints/{endpoint_id}/credential-profiles:
+    parameters: [ { $ref: "#/components/parameters/EndpointId" } ]
+    get:
+      tags: [connections]
+      operationId: listCredentialProfiles
+      summary: Credential profiles of an endpoint (never includes secrets)
+      responses:
+        "200":
+          description: Profiles.
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/CredentialProfile" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [connections]
+      operationId: createCredentialProfile
+      summary: Store a database credential (encrypted at rest; never returned)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateCredentialProfileRequest" }
+      responses:
+        "201": { description: Stored as version 1., content: { application/json: { schema: { $ref: "#/components/schemas/CredentialProfile" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/database-endpoints/{endpoint_id}/credential-profiles/{profile_id}/rotate:
+    parameters:
+      - $ref: "#/components/parameters/EndpointId"
+      - $ref: "#/components/parameters/ProfileId"
+    post:
+      tags: [connections]
+      operationId: rotateCredential
+      summary: Rotate a credential
+      description: |
+        The new password is first verified against a database of one of the profile's
+        connections (`409 credential_verification_failed` if it does not authenticate). It
+        then becomes the next version and pools using older versions are drained.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [password], properties: { password: { type: string, minLength: 1, maxLength: 1024, writeOnly: true } } }
+      responses:
+        "200": { description: Rotated., content: { application/json: { schema: { $ref: "#/components/schemas/RotationResult" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/database-endpoints/{endpoint_id}/databases:
+    parameters: [ { $ref: "#/components/parameters/EndpointId" } ]
+    get:
+      tags: [connections]
+      operationId: listLogicalDatabases
+      summary: Logical databases registered on an endpoint
+      responses:
+        "200":
+          description: Databases.
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/LogicalDatabase" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [connections]
+      operationId: createLogicalDatabase
+      summary: Register a logical database on an endpoint
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [database_name], properties: { database_name: { type: string, minLength: 1, maxLength: 63 } } }
+      responses:
+        "201": { description: Registered., content: { application/json: { schema: { $ref: "#/components/schemas/LogicalDatabase" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/database-endpoints/{endpoint_id}/discover-databases:
+    parameters: [ { $ref: "#/components/parameters/EndpointId" } ]
+    post:
+      tags: [connections]
+      operationId: discoverDatabases
+      summary: List databases on the endpoint visible to a credential profile
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [credential_profile_id]
+              properties:
+                credential_profile_id: { type: string, format: uuid }
+                maintenance_database: { type: string, default: postgres, maxLength: 63 }
+      responses:
+        "200":
+          description: Databases (bounded).
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/DiscoveredDatabase" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ConnectorFailure" }
+  /api/v1/connector-pools:
+    get:
+      tags: [connections]
+      operationId: getConnectorPoolStats
+      summary: Customer connection-pool budget usage of this API process (connection.manage)
+      responses:
+        "200": { description: Stats., content: { application/json: { schema: { $ref: "#/components/schemas/PoolStats" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/connections:
+    get:
+      tags: [connections]
+      operationId: listConnections
+      summary: Registered connections the caller may read (filtered by grants)
+      responses:
+        "200":
+          description: Connections.
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/Connection" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [connections]
+      operationId: createConnection
+      summary: Register a connection (environment + logical database + credential profile)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateConnectionRequest" }
+      responses:
+        "201": { description: Registered., content: { application/json: { schema: { $ref: "#/components/schemas/Connection" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/connections/{connection_id}:
+    parameters: [ { $ref: "#/components/parameters/ConnectionId" } ]
+    get:
+      tags: [connections]
+      operationId: getConnection
+      summary: One connection (404 when not visible to the caller)
+      responses:
+        "200": { description: Connection., content: { application/json: { schema: { $ref: "#/components/schemas/Connection" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [connections]
+      operationId: updateConnection
+      summary: Change access mode, status or credential profile (drains affected pools)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                access_mode: { $ref: "#/components/schemas/AccessMode" }
+                active: { type: boolean }
+                credential_profile_id: { type: string, format: uuid }
+      responses:
+        "200": { description: Updated., content: { application/json: { schema: { $ref: "#/components/schemas/Connection" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/connections/{connection_id}/test:
+    parameters: [ { $ref: "#/components/parameters/ConnectionId" } ]
+    post:
+      tags: [connections]
+      operationId: testConnection
+      summary: Connect once with the current credential and report server identity
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      responses:
+        "200": { description: Reachable., content: { application/json: { schema: { $ref: "#/components/schemas/ServerInfo" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/ConnectorFailure" }
+  /api/v1/connections/{connection_id}/snapshots:
+    parameters: [ { $ref: "#/components/parameters/ConnectionId" } ]
+    get:
+      tags: [schema]
+      operationId: listSchemaSnapshots
+      summary: Snapshot versions (newest first)
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page of snapshots.
+          content:
+            application/json:
+              schema: { type: object, required: [items, next_cursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/SchemaSnapshot" } }, next_cursor: { type: [string, "null"] } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [schema]
+      operationId: refreshSchemaSnapshot
+      summary: Capture the catalog (schema.read). A new version is stored only when the structure changed.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      responses:
+        "201": { description: New version stored., content: { application/json: { schema: { $ref: "#/components/schemas/RefreshResult" } } } }
+        "200": { description: Unchanged; latest version returned., content: { application/json: { schema: { $ref: "#/components/schemas/RefreshResult" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "502": { $ref: "#/components/responses/ConnectorFailure" }
+        "503": { $ref: "#/components/responses/ConnectorFailure" }
+  /api/v1/connections/{connection_id}/snapshots/compare:
+    parameters: [ { $ref: "#/components/parameters/ConnectionId" } ]
+    get:
+      tags: [schema]
+      operationId: compareSchemaSnapshots
+      summary: Compare two snapshot versions of one connection
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: integer, minimum: 1 } }
+        - { name: to, in: query, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        "200": { description: Report., content: { application/json: { schema: { $ref: "#/components/schemas/DriftReport" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/connections/{connection_id}/tables:
+    parameters: [ { $ref: "#/components/parameters/ConnectionId" } ]
+    get:
+      tags: [schema]
+      operationId: listTables
+      summary: Tables and views of the latest snapshot (keyset by schema, name)
+      parameters:
+        - { name: schema, in: query, schema: { type: string, maxLength: 63 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200": { description: Page., content: { application/json: { schema: { $ref: "#/components/schemas/TablePage" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/connections/{connection_id}/tables/{schema}/{table}:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionId"
+      - $ref: "#/components/parameters/SchemaName"
+      - $ref: "#/components/parameters/TableName"
+    get:
+      tags: [schema]
+      operationId: getTable
+      summary: Table metadata with row identity and verified/configured dependents
+      responses:
+        "200": { description: Table., content: { application/json: { schema: { $ref: "#/components/schemas/TableDetail" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/connections/{connection_id}/graph:
+    parameters: [ { $ref: "#/components/parameters/ConnectionId" } ]
+    get:
+      tags: [schema]
+      operationId: getRelationshipGraph
+      summary: Bounded relationship neighbourhood of a table (BFS, lazy expansion)
+      parameters:
+        - { name: schema, in: query, required: true, schema: { type: string } }
+        - { name: table, in: query, required: true, schema: { type: string } }
+        - { name: depth, in: query, schema: { type: integer, minimum: 0, maximum: 4, default: 2 } }
+        - { name: max_nodes, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        "200": { description: Neighbourhood., content: { application/json: { schema: { $ref: "#/components/schemas/Neighborhood" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/connections/{connection_id}/relationships:
+    parameters: [ { $ref: "#/components/parameters/ConnectionId" } ]
+    get:
+      tags: [schema]
+      operationId: listConfiguredRelationships
+      summary: Configured logical relationships
+      responses:
+        "200":
+          description: Relationships (at most 1000).
+          content:
+            application/json:
+              schema: { type: object, required: [items], properties: { items: { type: array, items: { $ref: "#/components/schemas/ConfiguredRelationship" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [schema]
+      operationId: configureRelationship
+      summary: Configure a logical relationship (connection.manage), validated against the latest snapshot
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConfigureRelationshipRequest" }
+      responses:
+        "201": { description: Configured., content: { application/json: { schema: { $ref: "#/components/schemas/ConfiguredRelationship" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/schema/drift:
+    post:
+      tags: [schema]
+      operationId: compareConnections
+      summary: Compare a baseline connection's latest snapshot with 1-20 target connections
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [baseline_connection_id, target_connection_ids]
+              properties:
+                baseline_connection_id: { type: string, format: uuid }
+                target_connection_ids: { type: array, minItems: 1, maxItems: 20, items: { type: string, format: uuid } }
+      responses:
+        "200": { description: Per-target reports., content: { application/json: { schema: { $ref: "#/components/schemas/DriftResult" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/schema/drift/acceptances:
+    post:
+      tags: [schema]
+      operationId: acceptDrift
+      summary: Accept an intentional difference between a baseline and a target (connection.manage)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [baseline_connection_id, target_connection_id, difference_key, reason]
+              properties:
+                baseline_connection_id: { type: string, format: uuid }
+                target_connection_id: { type: string, format: uuid }
+                difference_key: { type: string, minLength: 1, maxLength: 512 }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "204": { description: Accepted. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/connections/{connection_id}/tables/{schema}/{table}/records:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionId"
+      - $ref: "#/components/parameters/SchemaName"
+      - $ref: "#/components/parameters/TableName"
+    get:
+      tags: [records]
+      operationId: browseRecords
+      summary: Bounded keyset page of rows (query.execute.read). Read-only transaction.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200": { description: Page (also capped at 4 MiB of row data)., content: { application/json: { schema: { $ref: "#/components/schemas/RecordPage" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "502": { $ref: "#/components/responses/ConnectorFailure" }
+  /api/v1/connections/{connection_id}/tables/{schema}/{table}/records/lookup:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionId"
+      - $ref: "#/components/parameters/SchemaName"
+      - $ref: "#/components/parameters/TableName"
+    post:
+      tags: [records]
+      operationId: lookupRecord
+      summary: One row by identity, with parent rows and capped dependent counts (one statement)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [key], properties: { key: { $ref: "#/components/schemas/RecordKey" } } }
+      responses:
+        "200": { description: Row., content: { application/json: { schema: { $ref: "#/components/schemas/RecordLookup" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/connections/{connection_id}/tables/{schema}/{table}/record-updates:
+    parameters:
+      - $ref: "#/components/parameters/ConnectionId"
+      - $ref: "#/components/parameters/SchemaName"
+      - $ref: "#/components/parameters/TableName"
+    post:
+      tags: [data-operations]
+      operationId: previewRecordUpdate
+      summary: Preview a single-record update (data.update; production also production.write)
+      description: |
+        Inspects and validates without writing: live metadata must match the latest snapshot,
+        the row must exist, and the current values of the changed columns are captured for
+        optimistic concurrency. Changing identity (primary-key) columns requires
+        `acknowledge_primary_key_change` and is blocked while RESTRICT/NO ACTION dependents
+        exist. Values are never echoed back; the encrypted change is kept for execution.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecordUpdateRequest" }
+      responses:
+        "201": { description: Previewed., content: { application/json: { schema: { $ref: "#/components/schemas/DataOperation" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/data-operations/bulk-updates:
+    post:
+      tags: [data-operations]
+      operationId: previewBulkUpdate
+      summary: Preview one filtered update across 1-50 connections (data.update + data.bulk_update on every target)
+      description: |
+        Every target is authorized independently, inspected concurrently (bounded) and
+        checked against the baseline's column types. Ineligible targets are `blocked` with a
+        reason (`connection_read_only`, `snapshot_required`, `metadata_stale: ...`,
+        `incompatible_schema: ...`, `too_many_rows: ...`, connector error codes).
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BulkUpdateRequest" }
+      responses:
+        "201": { description: Previewed., content: { application/json: { schema: { $ref: "#/components/schemas/DataOperation" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { description: Body larger than 2 MiB. }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+  /api/v1/data-operations:
+    get:
+      tags: [data-operations]
+      operationId: listDataOperations
+      summary: Own operations (Organization Admins with connection.manage see all)
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: Page.
+          content:
+            application/json:
+              schema: { type: object, required: [items, next_cursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/DataOperationSummary" } }, next_cursor: { type: [string, "null"] } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/data-operations/{operation_id}:
+    parameters: [ { $ref: "#/components/parameters/OperationId" } ]
+    get:
+      tags: [data-operations]
+      operationId: getDataOperation
+      summary: Operation with per-target status (consolidated report)
+      responses:
+        "200": { description: Operation., content: { application/json: { schema: { $ref: "#/components/schemas/DataOperation" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/data-operations/{operation_id}/approve:
+    parameters: [ { $ref: "#/components/parameters/OperationId" } ]
+    post:
+      tags: [data-operations]
+      operationId: approveDataOperation
+      summary: Approve exactly the previewed operation (echo `preview_digest`) within 15 minutes
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [preview_digest], properties: { preview_digest: { type: string, maxLength: 64 } } }
+      responses:
+        "200": { description: Approved., content: { application/json: { schema: { $ref: "#/components/schemas/DataOperation" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/data-operations/{operation_id}/execute:
+    parameters: [ { $ref: "#/components/parameters/OperationId" } ]
+    post:
+      tags: [data-operations]
+      operationId: executeDataOperation
+      summary: Execute (or retry failed targets of) an approved operation
+      description: |
+        Targets are claimed durably before any customer database is touched, then executed
+        concurrently (bounded) with one transaction per target: metadata re-check, expected
+        row count, update, verification, commit. There is no distributed transaction.
+        Succeeded targets are never re-executed; `failed` targets can be retried with a new
+        Idempotency-Key; `uncertain` targets must be reconciled.
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      responses:
+        "200": { description: Final status per target., content: { application/json: { schema: { $ref: "#/components/schemas/DataOperation" } } } }
+        "428": { $ref: "#/components/responses/IdempotencyKeyRequired" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/v1/data-operations/{operation_id}/reconcile:
+    parameters: [ { $ref: "#/components/parameters/OperationId" } ]
+    post:
+      tags: [data-operations]
+      operationId: reconcileDataOperation
+      summary: Resolve targets with an unknown outcome by re-counting pending rows (read-only)
+      security: [ { sessionCookie: [], csrfHeader: [] } ]
+      responses:
+        "200": { description: Reconciled., content: { application/json: { schema: { $ref: "#/components/schemas/DataOperation" } } } }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
 components:
   securitySchemes:
     sessionCookie:
@@ -757,6 +1407,41 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
+    ProjectId:
+      name: project_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    EndpointId:
+      name: endpoint_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ProfileId:
+      name: profile_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ConnectionId:
+      name: connection_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    OperationId:
+      name: operation_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    SchemaName:
+      name: schema
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 63 }
+    TableName:
+      name: table
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 63 }
     Action:
       name: action
       in: query
@@ -806,11 +1491,19 @@ components:
         `member_not_eligible`, `organization_has_active_admin`, `grant_exists`,
         `idempotent_request_already_processed` (with `resource_id`),
         `idempotency_key_reused` (same key, different request).
+        Phase 3: `project_slug_taken`, `environment_slug_taken`, `endpoint_name_taken`,
+        `credential_profile_name_taken`, `logical_database_exists`, `connection_name_taken`,
+        `credential_verification_failed`, `connection_disabled`,
+        `capability_not_supported`, `snapshot_required`, `relationship_exists`,
+        `no_stable_identity`, `record_not_found`, `table_missing`, `preview_digest_mismatch`,
+        `operation_expired`, `operation_not_previewed`, `operation_not_executable`,
+        `nothing_to_execute`, `nothing_to_reconcile`, `target_missing`,
+        `database_constraint_violation`.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     ValidationFailed:
-      description: Invalid input (`validation_failed`, with `errors`) or `scope_not_available`.
+      description: Invalid input (`validation_failed`, with `errors`).
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -824,6 +1517,16 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
     IdempotencyKeyRequired:
       description: The `Idempotency-Key` header is missing or malformed (`idempotency_key_required`).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ConnectorFailure:
+      description: |
+        The customer database could not be used. `502`: `database_unreachable`,
+        `database_tls_failed`, `database_authentication_failed`, `database_missing`,
+        `database_permission_denied`, `database_timeout`, `database_error`. `503`:
+        `connector_capacity_exhausted` (global connection budget in use). Driver messages
+        are never returned.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -1190,6 +1893,18 @@ components:
         - permission.granted
         - permission.revoked
         - ip_allowlist.changed
+        - project.created
+        - environment.created
+        - database.endpoint.registered
+        - database.credential_profile.created
+        - database.credential.rotated
+        - database.logical_database.registered
+        - database.connection.registered
+        - database.connection.updated
+        - schema.relationship.configured
+        - schema.drift.accepted
+        - data.operation.previewed
+        - data.operation.approved
     SecurityEvent:
       type: object
       description: Metadata only. Never contains credentials, tokens, TOTP secrets, recovery codes, SQL or record values.
@@ -1210,7 +1925,7 @@ components:
           description: |
             Display label of `actor_user_id` (usernames are immutable). Null when there is no actor, or when the
             actor is not visible to the reader (an organization reader sees its own members and platform staff).
-        target_type: { type: [string, "null"], enum: [user, organization, session, grant, null] }
+        target_type: { type: [string, "null"], enum: [user, organization, session, grant, project, environment, database_endpoint, credential_profile, logical_database, database_connection, data_operation, null] }
         target_id: { type: [string, "null"], format: uuid }
         source_ip: { type: [string, "null"] }
         request_id: { type: [string, "null"], format: uuid }
@@ -1260,3 +1975,517 @@ components:
       properties:
         items: { type: array, items: { $ref: "#/components/schemas/ActivityEvent" } }
         next_cursor: { type: [string, "null"] }
+    # ---------------------------------------------------------------- Phase 3
+    Project:
+      type: object
+      required: [id, slug, name, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+    CreateProjectRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name]
+      properties:
+        slug: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,62}$" }
+        name: { type: string, minLength: 1, maxLength: 200 }
+    Environment:
+      type: object
+      required: [id, project_id, slug, name, is_production, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        is_production: { type: boolean }
+        created_at: { type: string, format: date-time }
+    CreateEnvironmentRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, name]
+      properties:
+        slug: { type: string, pattern: "^[a-z0-9][a-z0-9-]{1,62}$" }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        is_production: { type: boolean, default: false }
+    Engine: { type: string, enum: [postgresql] }
+    TlsMode: { type: string, enum: [disable, prefer, require, verify-ca, verify-full] }
+    AccessMode: { type: string, enum: [read_only, read_write] }
+    Capability:
+      type: string
+      enum: [connection_test, database_discovery, schema_discovery, relationship_discovery, record_browse,
+             query_execution, data_modification, transactions, cancellation, monitoring]
+    DatabaseEndpoint:
+      type: object
+      required: [id, name, engine, host, port, tls_mode, capabilities, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        engine: { $ref: "#/components/schemas/Engine" }
+        host: { type: string }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        tls_mode: { $ref: "#/components/schemas/TlsMode" }
+        capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        created_at: { type: string, format: date-time }
+    CreateDatabaseEndpointRequest:
+      type: object
+      additionalProperties: false
+      required: [name, engine, host, port, tls_mode]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        engine: { $ref: "#/components/schemas/Engine" }
+        host: { type: string, maxLength: 253, description: Hostname or IP literal. }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        tls_mode: { $ref: "#/components/schemas/TlsMode" }
+    CredentialProfile:
+      type: object
+      description: Never contains the secret.
+      required: [id, endpoint_id, name, username, current_version, created_at, rotated_at]
+      properties:
+        id: { type: string, format: uuid }
+        endpoint_id: { type: string, format: uuid }
+        name: { type: string }
+        username: { type: string }
+        current_version: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        rotated_at: { type: [string, "null"], format: date-time }
+    CreateCredentialProfileRequest:
+      type: object
+      additionalProperties: false
+      required: [name, username, password]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        username: { type: string, minLength: 1, maxLength: 63 }
+        password: { type: string, minLength: 1, maxLength: 1024, writeOnly: true }
+    RotationResult:
+      type: object
+      required: [profile, verified, pools_drained]
+      properties:
+        profile: { $ref: "#/components/schemas/CredentialProfile" }
+        verified: { type: boolean, description: The new credential authenticated against a database before activation. }
+        pools_drained: { type: integer, minimum: 0 }
+    LogicalDatabase:
+      type: object
+      required: [id, endpoint_id, database_name, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        endpoint_id: { type: string, format: uuid }
+        database_name: { type: string }
+        created_at: { type: string, format: date-time }
+    DiscoveredDatabase:
+      type: object
+      required: [name, can_connect]
+      properties:
+        name: { type: string }
+        can_connect: { type: boolean }
+    ServerInfo:
+      type: object
+      required: [engine, engine_version, database, current_user, read_only_session, tls]
+      properties:
+        engine: { $ref: "#/components/schemas/Engine" }
+        engine_version: { type: string }
+        database: { type: string }
+        current_user: { type: string }
+        read_only_session: { type: boolean }
+        tls: { type: boolean }
+    PoolStats:
+      type: object
+      required: [pools, budget_total, budget_available]
+      properties:
+        pools: { type: integer, minimum: 0 }
+        budget_total: { type: integer, minimum: 1 }
+        budget_available: { type: integer, minimum: 0 }
+    Connection:
+      type: object
+      required: [id, name, project_id, environment_id, is_production, endpoint_id, engine, logical_database_id,
+                 database_name, credential_profile_id, credential_version, access_mode, status, capabilities,
+                 permissions, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        project_id: { type: string, format: uuid }
+        environment_id: { type: string, format: uuid }
+        is_production: { type: boolean }
+        endpoint_id: { type: string, format: uuid }
+        engine: { $ref: "#/components/schemas/Engine" }
+        logical_database_id: { type: string, format: uuid }
+        database_name: { type: string }
+        credential_profile_id: { type: string, format: uuid }
+        credential_version: { type: integer }
+        access_mode: { $ref: "#/components/schemas/AccessMode" }
+        status: { type: string, enum: [active, disabled] }
+        capabilities: { type: array, items: { $ref: "#/components/schemas/Capability" } }
+        permissions:
+          type: array
+          description: The caller's effective database permissions on this connection.
+          items: { $ref: "#/components/schemas/Permission" }
+        created_at: { type: string, format: date-time }
+    CreateConnectionRequest:
+      type: object
+      additionalProperties: false
+      required: [name, environment_id, logical_database_id, credential_profile_id, access_mode]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        environment_id: { type: string, format: uuid }
+        logical_database_id: { type: string, format: uuid }
+        credential_profile_id: { type: string, format: uuid, description: Must belong to the same endpoint as the logical database. }
+        access_mode: { $ref: "#/components/schemas/AccessMode" }
+    SchemaSnapshot:
+      type: object
+      required: [id, connection_id, version, engine, engine_version, database_name, captured_at, digest,
+                 object_count, relationship_count, truncated]
+      properties:
+        id: { type: string, format: uuid }
+        connection_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        engine: { type: string }
+        engine_version: { type: string }
+        database_name: { type: string }
+        captured_at: { type: string, format: date-time }
+        digest: { type: string, description: SHA-256 (hex) of the canonical structure (planner estimates excluded). }
+        object_count: { type: integer }
+        relationship_count: { type: integer }
+        truncated: { type: boolean, description: More than 5000 tables; the snapshot holds the first 5000. }
+    RefreshResult:
+      type: object
+      required: [snapshot, changed]
+      properties:
+        snapshot: { $ref: "#/components/schemas/SchemaSnapshot" }
+        changed: { type: boolean }
+    TableRef:
+      type: object
+      additionalProperties: false
+      required: [schema, name]
+      properties:
+        schema: { type: string, maxLength: 63 }
+        name: { type: string, maxLength: 63 }
+    TableKind: { type: string, enum: [table, partitioned_table, view, materialized_view, foreign_table] }
+    RowIdentity:
+      type: string
+      enum: [key, row_location, none]
+      description: "`key`: primary key or NOT NULL unique key (editable). `row_location`: ctid paging only. `none`: first page only."
+    TableSummary:
+      type: object
+      required: [schema, name, kind, estimated_rows, column_count, primary_key, row_identity, foreign_key_count, referenced_by_count]
+      properties:
+        schema: { type: string }
+        name: { type: string }
+        kind: { $ref: "#/components/schemas/TableKind" }
+        estimated_rows: { type: integer, description: Planner estimate (-1 when never analyzed). }
+        column_count: { type: integer }
+        primary_key: { type: [array, "null"], items: { type: string } }
+        row_identity: { $ref: "#/components/schemas/RowIdentity" }
+        foreign_key_count: { type: integer }
+        referenced_by_count: { type: integer }
+    TablePage:
+      type: object
+      required: [snapshot_version, truncated_catalog, items, next_cursor]
+      properties:
+        snapshot_version: { type: integer }
+        truncated_catalog: { type: boolean }
+        items: { type: array, items: { $ref: "#/components/schemas/TableSummary" } }
+        next_cursor: { type: [string, "null"] }
+    Table:
+      type: object
+      description: Catalog metadata of one table or view.
+      required: [schema, name, kind, estimated_rows, columns, primary_key, unique_keys, foreign_keys, indexes, constraints]
+      properties:
+        schema: { type: string }
+        name: { type: string }
+        kind: { $ref: "#/components/schemas/TableKind" }
+        estimated_rows: { type: integer }
+        columns:
+          type: array
+          items:
+            type: object
+            required: [name, position, data_type, nullable, default, identity, generated]
+            properties:
+              name: { type: string }
+              position: { type: integer }
+              data_type: { type: string }
+              nullable: { type: boolean }
+              default: { type: [string, "null"] }
+              identity: { type: boolean }
+              generated: { type: boolean }
+        primary_key: { oneOf: [ { $ref: "#/components/schemas/Key" }, { type: "null" } ] }
+        unique_keys: { type: array, items: { $ref: "#/components/schemas/Key" } }
+        foreign_keys:
+          type: array
+          items:
+            type: object
+            required: [name, columns, referenced, referenced_columns, on_update, on_delete]
+            properties:
+              name: { type: string }
+              columns: { type: array, items: { type: string } }
+              referenced: { $ref: "#/components/schemas/TableRef" }
+              referenced_columns: { type: array, items: { type: string } }
+              on_update: { type: string }
+              on_delete: { type: string }
+        indexes:
+          type: array
+          items:
+            type: object
+            required: [name, unique, primary, method, definition]
+            properties:
+              name: { type: string }
+              unique: { type: boolean }
+              primary: { type: boolean }
+              method: { type: string }
+              definition: { type: string }
+        constraints:
+          type: array
+          items:
+            type: object
+            required: [name, kind, definition]
+            properties:
+              name: { type: string }
+              kind: { type: string, enum: [check, exclusion] }
+              definition: { type: string }
+    Key:
+      type: object
+      required: [name, columns]
+      properties:
+        name: { type: string }
+        columns: { type: array, items: { type: string } }
+    TableDetail:
+      type: object
+      required: [snapshot_version, table, row_identity, identity_columns, referenced_by, structure_digest]
+      properties:
+        snapshot_version: { type: integer }
+        table: { $ref: "#/components/schemas/Table" }
+        row_identity: { $ref: "#/components/schemas/RowIdentity" }
+        identity_columns: { type: array, items: { type: string } }
+        referenced_by: { type: array, items: { $ref: "#/components/schemas/RelationshipEdge" } }
+        structure_digest: { type: string }
+    RelationshipEdge:
+      type: object
+      required: [name, status, from, columns, to, referenced_columns]
+      properties:
+        name: { type: string }
+        status: { type: string, enum: [verified, configured, inferred] }
+        from: { $ref: "#/components/schemas/TableRef" }
+        columns: { type: array, items: { type: string } }
+        to: { $ref: "#/components/schemas/TableRef" }
+        referenced_columns: { type: array, items: { type: string } }
+        confidence: { type: number, minimum: 0, maximum: 1, description: Inferred edges only. }
+    Neighborhood:
+      type: object
+      required: [root, depth, nodes, edges, truncated, cycles_detected]
+      properties:
+        root: { $ref: "#/components/schemas/TableRef" }
+        depth: { type: integer }
+        nodes:
+          type: array
+          items:
+            type: object
+            required: [table, depth, expandable]
+            properties:
+              table: { $ref: "#/components/schemas/TableRef" }
+              depth: { type: integer }
+              expandable: { type: boolean, description: More relationships exist beyond this node. }
+        edges: { type: array, items: { $ref: "#/components/schemas/RelationshipEdge" } }
+        truncated: { type: boolean }
+        cycles_detected: { type: boolean }
+    ConfiguredRelationship:
+      type: object
+      required: [id, from, columns, to, referenced_columns, origin, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        from: { $ref: "#/components/schemas/TableRef" }
+        columns: { type: array, items: { type: string } }
+        to: { $ref: "#/components/schemas/TableRef" }
+        referenced_columns: { type: array, items: { type: string } }
+        origin: { type: string, enum: [configured, accepted_inference] }
+        created_at: { type: string, format: date-time }
+    ConfigureRelationshipRequest:
+      type: object
+      additionalProperties: false
+      required: [from, columns, to, referenced_columns]
+      properties:
+        from: { $ref: "#/components/schemas/TableRef" }
+        columns: { type: array, minItems: 1, maxItems: 32, items: { type: string } }
+        to: { $ref: "#/components/schemas/TableRef" }
+        referenced_columns: { type: array, minItems: 1, maxItems: 32, items: { type: string } }
+        accepted_inference: { type: boolean, default: false }
+    DriftDifference:
+      type: object
+      required: [key, kind, severity, table, accepted]
+      properties:
+        key: { type: string, description: Stable key used to accept the difference. }
+        kind:
+          type: string
+          enum: [missing_table, extra_table, table_kind_changed, missing_column, extra_column, type_changed,
+                 nullability_changed, default_changed, primary_key_changed, unique_key_missing, unique_key_extra,
+                 unique_key_changed, foreign_key_missing, foreign_key_extra, foreign_key_changed, index_missing,
+                 index_extra, index_changed, constraint_missing, constraint_extra, constraint_changed]
+        severity: { type: string, enum: [info, warning, breaking] }
+        table: { $ref: "#/components/schemas/TableRef" }
+        object: { type: string }
+        baseline: { type: string }
+        target: { type: string }
+        accepted: { type: boolean }
+    DriftReport:
+      type: object
+      required: [compatible, summary, blocking_reasons, differences, truncated]
+      properties:
+        compatible: { type: boolean, description: No unaccepted breaking difference. }
+        summary:
+          type: object
+          required: [breaking, warning, info, accepted]
+          properties:
+            breaking: { type: integer }
+            warning: { type: integer }
+            info: { type: integer }
+            accepted: { type: integer }
+        blocking_reasons: { type: array, items: { type: string } }
+        differences: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/DriftDifference" } }
+        truncated: { type: boolean }
+    DriftResult:
+      type: object
+      required: [baseline_connection_id, baseline_snapshot_version, targets]
+      properties:
+        baseline_connection_id: { type: string, format: uuid }
+        baseline_snapshot_version: { type: integer }
+        targets:
+          type: array
+          items:
+            type: object
+            required: [connection_id, snapshot_version, report]
+            properties:
+              connection_id: { type: string, format: uuid }
+              snapshot_version: { type: integer }
+              report: { $ref: "#/components/schemas/DriftReport" }
+    RecordKey:
+      type: object
+      description: Identity column → value (exactly the identity columns). Values are JSON scalars.
+      maxProperties: 32
+      additionalProperties: true
+    RecordPage:
+      type: object
+      required: [snapshot_version, row_identity, identity_columns, editable, rows, next_cursor]
+      properties:
+        snapshot_version: { type: integer }
+        row_identity: { $ref: "#/components/schemas/RowIdentity" }
+        identity_columns: { type: array, items: { type: string } }
+        editable: { type: boolean }
+        rows: { type: array, maxItems: 200, items: { type: object, additionalProperties: true } }
+        next_cursor: { type: [string, "null"] }
+    RecordLookup:
+      type: object
+      required: [snapshot_version, row, parents, dependents]
+      properties:
+        snapshot_version: { type: integer }
+        row: { type: object, additionalProperties: true }
+        parents:
+          type: array
+          items:
+            type: object
+            required: [relationship, table, row]
+            properties:
+              relationship: { type: string }
+              table: { type: string }
+              row: { type: [object, "null"], additionalProperties: true }
+        dependents:
+          type: array
+          items:
+            type: object
+            required: [relationship, table, count, capped]
+            properties:
+              relationship: { type: string }
+              table: { type: string }
+              count: { type: integer, minimum: 0, maximum: 1000 }
+              capped: { type: boolean }
+    RecordUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [key, changes]
+      properties:
+        key: { $ref: "#/components/schemas/RecordKey" }
+        changes: { type: object, minProperties: 1, maxProperties: 32, additionalProperties: true, description: Column → new value (null for SQL NULL; objects/arrays only for json/jsonb). }
+        acknowledge_primary_key_change: { type: boolean, default: false }
+    BulkUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [connection_ids, table, filter, changes]
+      properties:
+        connection_ids: { type: array, minItems: 1, maxItems: 50, items: { type: string, format: uuid } }
+        baseline_connection_id: { type: [string, "null"], format: uuid, description: Defines expected column types (defaults to the first id). }
+        table: { $ref: "#/components/schemas/TableRef" }
+        filter:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: object
+            additionalProperties: false
+            required: [column, op]
+            properties:
+              column: { type: string }
+              op: { type: string, enum: [eq, in, is_null, is_not_null] }
+              value: { description: For `eq`. }
+              values: { type: array, minItems: 1, maxItems: 1000, description: For `in`. }
+        changes: { type: object, minProperties: 1, maxProperties: 32, additionalProperties: true, description: Identity columns cannot be changed in bulk. }
+        max_rows_per_target: { type: integer, minimum: 1, maximum: 10000, default: 1000 }
+    DataOperationTarget:
+      type: object
+      required: [connection_id, project_id, environment_id, status, blocked_reason, expected_rows, affected_rows, error_code, attempts, finished_at]
+      properties:
+        connection_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        environment_id: { type: string, format: uuid }
+        status: { type: string, enum: [ready, blocked, executing, succeeded, failed, not_applied, uncertain] }
+        blocked_reason: { type: [string, "null"] }
+        expected_rows: { type: [integer, "null"] }
+        affected_rows: { type: [integer, "null"] }
+        error_code: { type: [string, "null"], description: "e.g. metadata_changed, rows_changed, database_constraint_violation, database_timeout" }
+        attempts: { type: integer }
+        finished_at: { type: [string, "null"], format: date-time }
+    DataOperation:
+      type: object
+      description: Never contains the changed values, the filter values or any row data.
+      required: [id, kind, status, schema, table, changed_columns, primary_key_change, warnings, preview_digest, created_by,
+                 created_at, expires_at, approved_by, approved_at, executed_at, completed_at, summary, targets]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [record_update, bulk_update] }
+        status: { type: string, enum: [previewed, approved, executing, completed, partially_completed, failed, needs_reconciliation] }
+        schema: { type: string }
+        table: { type: string }
+        changed_columns: { type: array, items: { type: string } }
+        primary_key_change: { type: boolean }
+        warnings: { type: array, items: { type: string } }
+        preview_digest: { type: string, description: Echo to approve. }
+        created_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        approved_by: { type: [string, "null"], format: uuid }
+        approved_at: { type: [string, "null"], format: date-time }
+        executed_at: { type: [string, "null"], format: date-time }
+        completed_at: { type: [string, "null"], format: date-time }
+        summary:
+          type: object
+          required: [targets, ready, blocked, executing, succeeded, failed, not_applied, uncertain, expected_rows, affected_rows]
+          properties:
+            targets: { type: integer }
+            ready: { type: integer }
+            blocked: { type: integer }
+            executing: { type: integer }
+            succeeded: { type: integer }
+            failed: { type: integer }
+            not_applied: { type: integer }
+            uncertain: { type: integer }
+            expected_rows: { type: integer }
+            affected_rows: { type: integer }
+        targets: { type: array, maxItems: 50, items: { $ref: "#/components/schemas/DataOperationTarget" } }
+    DataOperationSummary:
+      type: object
+      required: [id, kind, status, schema, table, created_by, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [record_update, bulk_update] }
+        status: { type: string }
+        schema: { type: string }
+        table: { type: string }
+        created_by: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }

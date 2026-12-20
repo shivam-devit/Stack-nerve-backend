@@ -189,6 +189,94 @@ pub async fn record(
     Ok(id)
 }
 
+/// Record several activity events with one INSERT (set-based; e.g. one event per target of a
+/// multi-database operation). All events must belong to the transaction's organization.
+pub async fn record_batch(
+    conn: &mut PgConnection,
+    events: &[NewActivityEvent],
+) -> Result<(), sqlx::Error> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let n: usize = events.len();
+    let mut ids: Vec<Uuid> = Vec::with_capacity(n);
+    let mut orgs: Vec<Uuid> = Vec::with_capacity(n);
+    let mut projects: Vec<Option<Uuid>> = Vec::with_capacity(n);
+    let mut environments: Vec<Option<Uuid>> = Vec::with_capacity(n);
+    let mut connections: Vec<Option<Uuid>> = Vec::with_capacity(n);
+    let mut actors: Vec<Uuid> = Vec::with_capacity(n);
+    let mut categories: Vec<&'static str> = Vec::with_capacity(n);
+    let mut occurred: Vec<OffsetDateTime> = Vec::with_capacity(n);
+    let mut ips: Vec<Option<String>> = Vec::with_capacity(n);
+    let mut results: Vec<&'static str> = Vec::with_capacity(n);
+    let mut durations: Vec<i32> = Vec::with_capacity(n);
+    let mut rows: Vec<Option<i64>> = Vec::with_capacity(n);
+    let mut requests: Vec<Option<Uuid>> = Vec::with_capacity(n);
+    let mut digests: Vec<Vec<u8>> = Vec::with_capacity(n);
+    for event in events {
+        let id: Uuid = Uuid::now_v7();
+        let duration: i32 = i32::try_from(event.duration_ms).unwrap_or(i32::MAX);
+        let affected: Option<i64> = event
+            .affected_rows
+            .map(|r| i64::try_from(r).unwrap_or(i64::MAX));
+        let ip: Option<IpAddr> = event.source_ip.map(canonical);
+        digests.push(
+            event_digest(
+                id,
+                event.organization_id,
+                event.project_id,
+                event.environment_id,
+                event.connection_id,
+                event.actor_user_id,
+                event.category.as_str(),
+                event.occurred_at,
+                ip,
+                event.result.as_str(),
+                duration,
+                affected,
+                event.request_id,
+            )
+            .to_vec(),
+        );
+        ids.push(id);
+        orgs.push(event.organization_id);
+        projects.push(event.project_id);
+        environments.push(event.environment_id);
+        connections.push(event.connection_id);
+        actors.push(event.actor_user_id);
+        categories.push(event.category.as_str());
+        occurred.push(event.occurred_at);
+        ips.push(ip.map(|a| a.to_string()));
+        results.push(event.result.as_str());
+        durations.push(duration);
+        rows.push(affected);
+        requests.push(event.request_id);
+    }
+    sqlx::query(
+        "INSERT INTO audit_database_activity (id, organization_id, project_id, environment_id, connection_id, \
+           actor_user_id, category, occurred_at, source_ip, result, duration_ms, affected_rows, request_id, digest) \
+         SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[], $6::uuid[], $7::text[], \
+           $8::timestamptz[], $9::text[]::inet[], $10::text[], $11::int4[], $12::int8[], $13::uuid[], $14::bytea[])",
+    )
+    .bind(&ids)
+    .bind(&orgs)
+    .bind(&projects)
+    .bind(&environments)
+    .bind(&connections)
+    .bind(&actors)
+    .bind(&categories)
+    .bind(&occurred)
+    .bind(&ips)
+    .bind(&results)
+    .bind(&durations)
+    .bind(&rows)
+    .bind(&requests)
+    .bind(&digests)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 fn fold_events(events: &[(i64, Vec<u8>)]) -> [u8; 32] {
     let mut h: Sha256 = Sha256::new();
     for (seq, digest) in events {

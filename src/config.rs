@@ -33,6 +33,17 @@ const ACQUIRE_TIMEOUT_MS_RANGE: (u64, u64) = (100, 60_000);
 const STATEMENT_TIMEOUT_MS_RANGE: (u64, u64) = (100, 300_000);
 const MAX_IDENTIFIER_LEN: usize = 63;
 
+// Customer database connectors (Phase 3).
+const DEFAULT_CONNECTOR_GLOBAL_MAX: u32 = 32;
+const DEFAULT_CONNECTOR_PER_CONNECTION_MAX: u32 = 4;
+const DEFAULT_CONNECTOR_STATEMENT_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_CONNECTOR_CONNECT_TIMEOUT_MS: u64 = 5_000;
+const CONNECTOR_GLOBAL_MAX_RANGE: (u32, u32) = (1, 1_000);
+const CONNECTOR_PER_CONNECTION_MAX_RANGE: (u32, u32) = (1, 32);
+const CONNECTOR_STATEMENT_TIMEOUT_MS_RANGE: (u64, u64) = (500, 25_000);
+const CONNECTOR_CONNECT_TIMEOUT_MS_RANGE: (u64, u64) = (500, 20_000);
+const CONNECTOR_BULK_CONCURRENCY_RANGE: (u32, u32) = (1, 64);
+
 /// Which process is loading configuration. Determines which database credentials are required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigProfile {
@@ -148,6 +159,47 @@ pub struct SecurityConfig {
     pub trusted_proxies: Vec<IpNet>,
     /// `Secure` cookies (and the `__Host-` prefix) everywhere except APP_ENV=local.
     pub cookie_secure: bool,
+    /// Customer database connector limits and the credential encryption key.
+    pub connectors: ConnectorConfig,
+}
+
+/// Customer database connectors: credential key and global resource limits.
+#[derive(Debug)]
+pub struct ConnectorConfig {
+    /// Base64 256-bit key encrypting customer database credentials and data-operation
+    /// specifications (`CONNECTOR_CREDENTIALS_KEY`); separate from the TOTP key.
+    pub credentials_key: SecretString,
+    /// Upper bound on customer database connections across all pools (`CONNECTOR_POOL_GLOBAL_MAX`).
+    pub global_max_connections: u32,
+    /// Upper bound per registered connection pool (`CONNECTOR_POOL_MAX_PER_CONNECTION`).
+    pub per_connection_max: u32,
+    /// Server-side statement timeout on customer sessions (`CONNECTOR_STATEMENT_TIMEOUT_MS`);
+    /// kept below the 30 s request timeout so a query never outlives its request.
+    pub statement_timeout: Duration,
+    /// TCP connect and pool acquisition timeout (`CONNECTOR_CONNECT_TIMEOUT_MS`).
+    pub connect_timeout: Duration,
+    /// Targets executed concurrently by a multi-database operation (`CONNECTOR_BULK_CONCURRENCY`;
+    /// default: available CPU cores, at most 8).
+    pub bulk_concurrency: u32,
+}
+
+impl ConnectorConfig {
+    /// Test-friendly limits with the given key.
+    pub fn with_key(credentials_key: SecretString) -> Self {
+        Self {
+            credentials_key,
+            global_max_connections: DEFAULT_CONNECTOR_GLOBAL_MAX,
+            per_connection_max: DEFAULT_CONNECTOR_PER_CONNECTION_MAX,
+            statement_timeout: Duration::from_millis(DEFAULT_CONNECTOR_STATEMENT_TIMEOUT_MS),
+            connect_timeout: Duration::from_millis(DEFAULT_CONNECTOR_CONNECT_TIMEOUT_MS),
+            bulk_concurrency: default_bulk_concurrency(),
+        }
+    }
+}
+
+fn default_bulk_concurrency() -> u32 {
+    let cores: usize = std::thread::available_parallelism().map_or(2, |n| n.get());
+    u32::try_from(cores.min(8)).unwrap_or(8)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +307,10 @@ impl Config {
             ConfigProfile::Api => reader.security(),
             ConfigProfile::Migrator => None,
         };
+        let connectors: Option<ConnectorConfig> = match profile {
+            ConfigProfile::Api => reader.connectors(),
+            ConfigProfile::Migrator => None,
+        };
 
         // Cross-field rules.
         if let (Some(env), Some(mode)) = (environment, ssl_mode)
@@ -322,11 +378,14 @@ impl Config {
                     statement_timeout: Duration::from_millis(statement_timeout_ms),
                 },
                 log: LogConfig { filter },
-                security: security.map(|(encryption_key, trusted_proxies)| SecurityConfig {
-                    encryption_key,
-                    trusted_proxies,
-                    cookie_secure: environment != AppEnvironment::Local,
-                }),
+                security: security.zip(connectors).map(
+                    |((encryption_key, trusted_proxies), connectors)| SecurityConfig {
+                        encryption_key,
+                        trusted_proxies,
+                        cookie_secure: environment != AppEnvironment::Local,
+                        connectors,
+                    },
+                ),
             }),
             _ => Err(ConfigError { problems }),
         }
@@ -448,6 +507,62 @@ where
         Some((key, proxies))
     }
 
+    fn connectors(&mut self) -> Option<ConnectorConfig> {
+        let key: Option<SecretString> = self
+            .required("CONNECTOR_CREDENTIALS_KEY")
+            .map(SecretString::from);
+        if let Some(key) = &key
+            && SecretBox::from_base64(key).is_err()
+        {
+            self.problem(
+                "CONNECTOR_CREDENTIALS_KEY must be the base64 encoding of exactly 32 random bytes"
+                    .to_owned(),
+            );
+        }
+        let global: Option<u32> = self.bounded(
+            "CONNECTOR_POOL_GLOBAL_MAX",
+            DEFAULT_CONNECTOR_GLOBAL_MAX,
+            CONNECTOR_GLOBAL_MAX_RANGE,
+        );
+        let per: Option<u32> = self.bounded(
+            "CONNECTOR_POOL_MAX_PER_CONNECTION",
+            DEFAULT_CONNECTOR_PER_CONNECTION_MAX,
+            CONNECTOR_PER_CONNECTION_MAX_RANGE,
+        );
+        let statement: Option<u64> = self.bounded(
+            "CONNECTOR_STATEMENT_TIMEOUT_MS",
+            DEFAULT_CONNECTOR_STATEMENT_TIMEOUT_MS,
+            CONNECTOR_STATEMENT_TIMEOUT_MS_RANGE,
+        );
+        let connect: Option<u64> = self.bounded(
+            "CONNECTOR_CONNECT_TIMEOUT_MS",
+            DEFAULT_CONNECTOR_CONNECT_TIMEOUT_MS,
+            CONNECTOR_CONNECT_TIMEOUT_MS_RANGE,
+        );
+        let bulk: Option<u32> = self.bounded(
+            "CONNECTOR_BULK_CONCURRENCY",
+            default_bulk_concurrency(),
+            CONNECTOR_BULK_CONCURRENCY_RANGE,
+        );
+        if let (Some(global), Some(per)) = (global, per)
+            && per > global
+        {
+            self.problem(format!(
+                "CONNECTOR_POOL_MAX_PER_CONNECTION ({per}) must not exceed CONNECTOR_POOL_GLOBAL_MAX ({global})"
+            ));
+            return None;
+        }
+        let key: SecretString = key.filter(|k| SecretBox::from_base64(k).is_ok())?;
+        Some(ConnectorConfig {
+            credentials_key: key,
+            global_max_connections: global?,
+            per_connection_max: per?,
+            statement_timeout: Duration::from_millis(statement?),
+            connect_timeout: Duration::from_millis(connect?),
+            bulk_concurrency: bulk?,
+        })
+    }
+
     fn log_filter(&mut self, key: &str) -> Option<String> {
         let filter: String = self
             .optional(key)
@@ -480,6 +595,10 @@ mod tests {
             (
                 "SECRETS_ENCRYPTION_KEY",
                 "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ),
+            (
+                "CONNECTOR_CREDENTIALS_KEY",
+                "HyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4=",
             ),
         ])
     }

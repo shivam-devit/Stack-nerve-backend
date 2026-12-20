@@ -82,6 +82,18 @@ string_enum!(
         PermissionGranted => "permission.granted",
         PermissionRevoked => "permission.revoked",
         IpAllowlistChanged => "ip_allowlist.changed",
+        ProjectCreated => "project.created",
+        EnvironmentCreated => "environment.created",
+        EndpointRegistered => "database.endpoint.registered",
+        CredentialProfileCreated => "database.credential_profile.created",
+        CredentialRotated => "database.credential.rotated",
+        LogicalDatabaseRegistered => "database.logical_database.registered",
+        ConnectionRegistered => "database.connection.registered",
+        ConnectionUpdated => "database.connection.updated",
+        RelationshipConfigured => "schema.relationship.configured",
+        DriftAccepted => "schema.drift.accepted",
+        OperationPreviewed => "data.operation.previewed",
+        OperationApproved => "data.operation.approved",
     }
 );
 
@@ -96,6 +108,13 @@ string_enum!(TargetType {
     Organization => "organization",
     Session => "session",
     Grant => "grant",
+    Project => "project",
+    Environment => "environment",
+    Endpoint => "database_endpoint",
+    CredentialProfile => "credential_profile",
+    LogicalDatabase => "logical_database",
+    Connection => "database_connection",
+    Operation => "data_operation",
 });
 
 /// Bounded, scalar-only event details.

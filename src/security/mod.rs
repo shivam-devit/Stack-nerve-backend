@@ -1,6 +1,7 @@
 //! Security primitives: randomness, hashing, password hashing, TOTP, secret encryption.
 //! No I/O; no knowledge of users, organizations or HTTP.
 
+pub mod keys;
 pub mod password;
 pub mod secret_box;
 pub mod token;
