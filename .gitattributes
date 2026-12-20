@@ -1,0 +1,4 @@
+# Keep LF everywhere. sqlx checksums migration files byte-for-byte, so a CRLF
+# checkout would make an applied migration look modified.
+* text=auto eol=lf
+*.sql text eol=lf
