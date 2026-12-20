@@ -245,6 +245,39 @@ cargo run --bin stacknerve-admin -- audit-verify          # recompute every hash
 cargo run --bin stacknerve-admin -- audit-checkpoint      # fold settled database-activity events into chained checkpoints
 ```
 
+### 5.5 Postman collection
+
+[`api/postman/StackNerve.postman_collection.json`](api/postman/StackNerve.postman_collection.json) covers every
+Phase 2 endpoint (53 requests, 97 assertions). It runs health, Super Admin activation and sign-in,
+organization creation, initial-admin reissue, Organization Admin activation and administration, audit with
+labels and cursor pagination, the negative cases (generic 401, CSRF 403, role 403, 409 conflicts), and
+session revocation. TOTP codes are computed in pre-request scripts from the secret captured during
+enrollment. The session cookie stays in the cookie jar, and the CSRF token is captured from the sign-in response.
+
+The collection file holds no credentials. In Postman: **Import** the file, then set these collection
+variables' *current values*: `baseUrl`, `superAdminUsername`, `superAdminTemporaryPassword` (a
+never-activated Super Admin) and `newPassword`. Then run the collection in folder order. Each run creates
+one organization, its admin and one developer, so run it against a database where that is acceptable.
+
+Command-line run with newman (uses Node.js; the values are typed at the prompt and not stored):
+
+```powershell
+$u = Read-Host "Super Admin username"; $t = Read-Host "Temporary password" -AsSecureString; $p = Read-Host "New permanent password" -AsSecureString
+$plain = { param($s) [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) }
+npx --yes newman@6 run api\postman\StackNerve.postman_collection.json --env-var "superAdminUsername=$u" `
+  --env-var "superAdminTemporaryPassword=$(& $plain $t)" --env-var "newPassword=$(& $plain $p)"
+```
+
+**Postman MCP server (optional).** With it, Claude Code can work with your Postman workspace. Create a
+Postman API key (Postman, then Settings, then API keys), then register the server yourself. Type the key
+only in your own terminal, never in chat:
+
+```powershell
+$env:POSTMAN_API_KEY = Read-Host "Postman API key"
+claude mcp add postman --scope user --env "POSTMAN_API_KEY=$env:POSTMAN_API_KEY" -- npx -y @postman/postman-mcp-server
+claude mcp list
+```
+
 ---
 
 ## 6. Quality checks

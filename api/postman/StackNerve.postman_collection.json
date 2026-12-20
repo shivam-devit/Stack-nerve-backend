@@ -1,0 +1,2468 @@
+{
+  "info": {
+    "name": "StackNerve API (Phase 2)",
+    "_postman_id": "8a3a7c2e-3f0f-4d55-9a1d-5b8f6c0d2e11",
+    "description": "Local verification of the StackNerve backend Phase 2 contract (api/openapi.yaml).\n\nBefore running, set these collection variables (current value only; never commit values):\n* `baseUrl` - default http://127.0.0.1:9999\n* `superAdminUsername` and `superAdminTemporaryPassword` - from `stacknerve-admin bootstrap-super-admin` (folder 1 activates the account). For an already-activated Super Admin, skip folder 1 and set `superAdminTotpSecret` instead.\n* `newPassword` - the permanent password to set (min. 12 characters); also used for the new Organization Admin created in folder 3.\n\nThe session cookie is HttpOnly and handled by the cookie jar; the CSRF token is captured from the sign-in response into `csrfToken`. TOTP codes are computed locally from the captured secrets; a request waits for the next 30-second step instead of replaying one.\n\nRun order matters (folders 0-6). The run creates one organization, its admin and one developer.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:9999"
+    },
+    {
+      "key": "superAdminUsername",
+      "value": ""
+    },
+    {
+      "key": "superAdminTemporaryPassword",
+      "value": "",
+      "type": "secret"
+    },
+    {
+      "key": "superAdminTotpSecret",
+      "value": "",
+      "type": "secret"
+    },
+    {
+      "key": "newPassword",
+      "value": "",
+      "type": "secret"
+    },
+    {
+      "key": "csrfToken",
+      "value": ""
+    },
+    {
+      "key": "flowToken",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Health",
+      "item": [
+        {
+          "name": "Liveness",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health/live",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "health",
+                "live"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('process is up', () => pm.expect(pm.response.json().status).to.eql('ok'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Readiness (database)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health/ready",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "health",
+                "ready"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('database is up', () => pm.expect(pm.response.json().checks.database).to.eql('up'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Invalid credentials are generic",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"no.such.user\",\n  \"password\": \"not-the-password\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 401', () => pm.response.to.have.status(401));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('invalid_credentials');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "No session -> 401",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/session",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "session"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 401', () => pm.response.to.have.status(401));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('unauthenticated');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "1. Super Admin activation (first time only)",
+      "item": [
+        {
+          "name": "SA 1. Sign in with temporary password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{superAdminUsername}}\",\n  \"password\": \"{{superAdminTemporaryPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('next step is TOTP enrollment', () => pm.expect(body.next_step).to.eql('totp_enrollment'));",
+                  "pm.collectionVariables.set('flowToken', body.flow_token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SA 2. Start TOTP enrollment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/enrollment/totp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "enrollment",
+                "totp"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('QR code, otpauth URI and 10 recovery codes', () => {",
+                  "  pm.expect(body.qr_svg).to.include('<svg');",
+                  "  pm.expect(body.otpauth_uri).to.match(/^otpauth:\\/\\/totp\\/StackNerve:/);",
+                  "  pm.expect(body.recovery_codes).to.have.lengthOf(10);",
+                  "});",
+                  "pm.test('response is not cacheable', () => pm.expect(pm.response.headers.get('Cache-Control')).to.eql('no-store'));",
+                  "// Kept only in this run's collection variables (never in the exported file).",
+                  "pm.collectionVariables.set('superAdminTotpSecret', body.secret);",
+                  "pm.collectionVariables.unset('totpLastStep_superAdminTotpSecret');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SA 3. Verify authenticator code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/enrollment/totp/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "enrollment",
+                "totp",
+                "verify"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\",\n  \"code\": \"{{totpCode}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// RFC 6238 TOTP (SHA-1, 6 digits, 30 s) from a Base32 secret held in a collection variable.",
+                  "// Waits for the next 30-second step when the current one was already used with this secret",
+                  "// (the server rejects replayed steps).",
+                  "async function totpCode(secretVar) {",
+                  "  const CryptoJS = require('crypto-js');",
+                  "  const raw = (pm.variables.get(secretVar) || '').replace(/[\\s=]/g, '').toUpperCase();",
+                  "  if (!raw) { throw new Error(secretVar + ' is empty'); }",
+                  "  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';",
+                  "  let bits = 0, value = 0; const bytes = [];",
+                  "  for (const c of raw) {",
+                  "    const i = alphabet.indexOf(c);",
+                  "    if (i < 0) { throw new Error(secretVar + ' is not Base32'); }",
+                  "    value = (value << 5) | i; bits += 5;",
+                  "    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 0xff); bits -= 8; }",
+                  "  }",
+                  "  const words = [];",
+                  "  bytes.forEach((b, i) => { words[i >>> 2] |= b << (24 - (i % 4) * 8); });",
+                  "  const key = CryptoJS.lib.WordArray.create(words, bytes.length);",
+                  "  const usedVar = 'totpLastStep_' + secretVar;",
+                  "  const used = Number(pm.collectionVariables.get(usedVar) || -1);",
+                  "  let step = Math.floor(Date.now() / 30000);",
+                  "  if (step <= used) {",
+                  "    const waitMs = (used + 1) * 30000 - Date.now() + 750;",
+                  "    console.log('waiting ' + Math.ceil(waitMs / 1000) + ' s for the next TOTP step');",
+                  "    await new Promise((resolve) => setTimeout(resolve, waitMs));",
+                  "    step = Math.floor(Date.now() / 30000);",
+                  "  }",
+                  "  const counter = CryptoJS.lib.WordArray.create([Math.floor(step / 4294967296), step >>> 0], 8);",
+                  "  const hex = CryptoJS.HmacSHA1(counter, key).toString();",
+                  "  const offset = parseInt(hex.slice(-1), 16);",
+                  "  const code = (parseInt(hex.substr(offset * 2, 8), 16) & 0x7fffffff) % 1000000;",
+                  "  pm.collectionVariables.set(usedVar, String(step));",
+                  "  return String(code).padStart(6, '0');",
+                  "}",
+                  "",
+                  "return (async () => {",
+                  "  pm.variables.set('totpCode', await totpCode('superAdminTotpSecret'));",
+                  "})();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('next step is password', () => pm.expect(pm.response.json().next_step).to.eql('set_password'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SA 4. Set permanent password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/enrollment/password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "enrollment",
+                "password"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\",\n  \"new_password\": \"{{newPassword}}\",\n  \"confirm_password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('account activated; sign in next', () => pm.expect(pm.response.json().next_step).to.eql('login'));",
+                  "pm.collectionVariables.unset('flowToken');"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. Platform Super Admin",
+      "item": [
+        {
+          "name": "SA Sign in: password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{superAdminUsername}}\",\n  \"password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('next step is TOTP', () => pm.expect(body.next_step).to.eql('totp'));",
+                  "pm.collectionVariables.set('flowToken', body.flow_token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SA Sign in: TOTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login/totp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login",
+                "totp"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\",\n  \"code\": \"{{totpCode}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// RFC 6238 TOTP (SHA-1, 6 digits, 30 s) from a Base32 secret held in a collection variable.",
+                  "// Waits for the next 30-second step when the current one was already used with this secret",
+                  "// (the server rejects replayed steps).",
+                  "async function totpCode(secretVar) {",
+                  "  const CryptoJS = require('crypto-js');",
+                  "  const raw = (pm.variables.get(secretVar) || '').replace(/[\\s=]/g, '').toUpperCase();",
+                  "  if (!raw) { throw new Error(secretVar + ' is empty'); }",
+                  "  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';",
+                  "  let bits = 0, value = 0; const bytes = [];",
+                  "  for (const c of raw) {",
+                  "    const i = alphabet.indexOf(c);",
+                  "    if (i < 0) { throw new Error(secretVar + ' is not Base32'); }",
+                  "    value = (value << 5) | i; bits += 5;",
+                  "    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 0xff); bits -= 8; }",
+                  "  }",
+                  "  const words = [];",
+                  "  bytes.forEach((b, i) => { words[i >>> 2] |= b << (24 - (i % 4) * 8); });",
+                  "  const key = CryptoJS.lib.WordArray.create(words, bytes.length);",
+                  "  const usedVar = 'totpLastStep_' + secretVar;",
+                  "  const used = Number(pm.collectionVariables.get(usedVar) || -1);",
+                  "  let step = Math.floor(Date.now() / 30000);",
+                  "  if (step <= used) {",
+                  "    const waitMs = (used + 1) * 30000 - Date.now() + 750;",
+                  "    console.log('waiting ' + Math.ceil(waitMs / 1000) + ' s for the next TOTP step');",
+                  "    await new Promise((resolve) => setTimeout(resolve, waitMs));",
+                  "    step = Math.floor(Date.now() / 30000);",
+                  "  }",
+                  "  const counter = CryptoJS.lib.WordArray.create([Math.floor(step / 4294967296), step >>> 0], 8);",
+                  "  const hex = CryptoJS.HmacSHA1(counter, key).toString();",
+                  "  const offset = parseInt(hex.slice(-1), 16);",
+                  "  const code = (parseInt(hex.substr(offset * 2, 8), 16) & 0x7fffffff) % 1000000;",
+                  "  pm.collectionVariables.set(usedVar, String(step));",
+                  "  return String(code).padStart(6, '0');",
+                  "}",
+                  "",
+                  "return (async () => {",
+                  "  pm.variables.set('totpCode', await totpCode('superAdminTotpSecret'));",
+                  "})();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('session issued with HttpOnly cookie and CSRF token', () => {",
+                  "  pm.expect(body.csrf_token).to.be.a('string');",
+                  "  const cookies = pm.response.headers.all().filter((h) => h.key.toLowerCase() === 'set-cookie').map((h) => h.value);",
+                  "  pm.expect(cookies.some((c) => /sn_session=/.test(c) && /HttpOnly/i.test(c) && /SameSite=Strict/i.test(c))).to.be.true;",
+                  "});",
+                  "pm.collectionVariables.set('csrfToken', body.csrf_token);",
+                  "pm.collectionVariables.unset('flowToken');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Current session",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/session",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "session"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('Super Admin principal', () => {",
+                  "  pm.expect(body.user.role).to.eql('PLATFORM_SUPER_ADMIN');",
+                  "  pm.expect(body.permissions).to.include('platform.audit.read_all');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Permission catalogue",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/authorization/catalog",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "authorization",
+                "catalog"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create organization without CSRF -> 403",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/organizations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "organizations"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"slug\": \"csrf-check\",\n  \"name\": \"CSRF check\",\n  \"initial_admin\": {\n    \"username\": \"csrf.check\",\n    \"display_name\": \"x\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 403', () => pm.response.to.have.status(403));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('csrf_failed');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create organization + initial Organization Admin",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/organizations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "organizations"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"slug\": \"{{orgSlug}}\",\n  \"name\": \"Postman Verification {{orgSlug}}\",\n  \"initial_admin\": {\n    \"username\": \"{{orgAdminUsername}}\",\n    \"display_name\": \"Postman Org Admin\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const suffix = Math.random().toString(16).slice(2, 10);",
+                  "pm.collectionVariables.set('orgSlug', 'postman-' + suffix);",
+                  "pm.collectionVariables.set('orgAdminUsername', 'pm.admin.' + suffix);",
+                  "pm.collectionVariables.set('developerUsername', 'pm.dev.' + suffix);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('organization, pending admin and one-time credential', () => {",
+                  "  pm.expect(body.initial_admin.role).to.eql('ORGANIZATION_ADMIN');",
+                  "  pm.expect(body.initial_admin.status).to.eql('pending_activation');",
+                  "  pm.expect(body.credential.temporary_password).to.be.a('string');",
+                  "});",
+                  "pm.collectionVariables.set('organizationId', body.organization.id);",
+                  "pm.collectionVariables.set('orgAdminId', body.initial_admin.id);",
+                  "pm.collectionVariables.set('orgAdminTemporaryPassword', body.credential.temporary_password);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List organizations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/organizations?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "organizations?limit=20"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('new organization listed with counts', () => {",
+                  "  const org = body.items.find((o) => o.id === pm.collectionVariables.get('organizationId'));",
+                  "  pm.expect(org).to.exist;",
+                  "  pm.expect(org.member_count).to.eql(1);",
+                  "  pm.expect(org.active_admin_count).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get organization",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/organizations/{{organizationId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "organizations",
+                "{{organizationId}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Organization users (read-only)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/organizations/{{organizationId}}/users",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "organizations",
+                "{{organizationId}}",
+                "users"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('initial admin listed', () => pm.expect(pm.response.json().items).to.have.lengthOf(1));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reissue initial admin temporary password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/organizations/{{organizationId}}/initial-admin/temporary-password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "organizations",
+                "{{organizationId}}",
+                "initial-admin",
+                "temporary-password"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('same member, new password', () => {",
+                  "  pm.expect(body.member.id).to.eql(pm.collectionVariables.get('orgAdminId'));",
+                  "  pm.expect(body.credential.temporary_password).to.not.eql(pm.collectionVariables.get('orgAdminTemporaryPassword'));",
+                  "});",
+                  "pm.collectionVariables.set('orgAdminPreviousTemporaryPassword', pm.collectionVariables.get('orgAdminTemporaryPassword'));",
+                  "pm.collectionVariables.set('orgAdminTemporaryPassword', body.credential.temporary_password);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Platform audit: this organization",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/audit/security-events?organization_id={{organizationId}}&limit=50",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "audit",
+                "security-events?organization_id={{organizationId}}&limit=50"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('creation and reissue audited with labels', () => {",
+                  "  const created = body.items.find((e) => e.action === 'organization.created');",
+                  "  pm.expect(created.actor_username).to.eql(pm.variables.get('superAdminUsername'));",
+                  "  pm.expect(created.organization_slug).to.eql(pm.collectionVariables.get('orgSlug'));",
+                  "  const reissued = body.items.find((e) => e.action === 'user.temporary_password_reissued');",
+                  "  pm.expect(reissued.details.reason).to.eql('initial_admin_not_activated');",
+                  "});",
+                  "",
+                  "pm.test('events carry display labels, never secrets', () => {",
+                  "  for (const e of body.items) {",
+                  "    pm.expect(e).to.have.property('actor_username');",
+                  "    pm.expect(e).to.have.property('organization_slug');",
+                  "    const text = JSON.stringify(e).toLowerCase();",
+                  "    ['password', 'secret', 'token', 'recovery_code', 'sql'].forEach((w) => pm.expect(text).to.not.include('\"' + w));",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Platform audit: all organizations, page 1",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/audit/security-events?limit=2",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "audit",
+                "security-events?limit=2"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('page size respected', () => pm.expect(body.items.length).to.be.at.most(2));",
+                  "pm.collectionVariables.set('auditCursor', body.next_cursor || '');",
+                  "",
+                  "pm.test('events carry display labels, never secrets', () => {",
+                  "  for (const e of body.items) {",
+                  "    pm.expect(e).to.have.property('actor_username');",
+                  "    pm.expect(e).to.have.property('organization_slug');",
+                  "    const text = JSON.stringify(e).toLowerCase();",
+                  "    ['password', 'secret', 'token', 'recovery_code', 'sql'].forEach((w) => pm.expect(text).to.not.include('\"' + w));",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Platform audit: all organizations, page 2 (cursor)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/audit/security-events?limit=2&cursor={{auditCursor}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "audit",
+                "security-events?limit=2&cursor={{auditCursor}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Platform database activity",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/audit/database-activity?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "audit",
+                "database-activity?limit=20"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Super Admin cannot manage members -> 403",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 403', () => pm.response.to.have.status(403));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('forbidden');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign out",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/logout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "logout"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. Organization Admin activation",
+      "item": [
+        {
+          "name": "Previous temporary password no longer works",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{orgAdminUsername}}\",\n  \"password\": \"{{orgAdminPreviousTemporaryPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 401', () => pm.response.to.have.status(401));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('invalid_credentials');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "OA 1. Sign in with temporary password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{orgAdminUsername}}\",\n  \"password\": \"{{orgAdminTemporaryPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('next step is TOTP enrollment', () => pm.expect(body.next_step).to.eql('totp_enrollment'));",
+                  "pm.collectionVariables.set('flowToken', body.flow_token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "OA 2. Start TOTP enrollment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/enrollment/totp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "enrollment",
+                "totp"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('QR code, otpauth URI and 10 recovery codes', () => {",
+                  "  pm.expect(body.qr_svg).to.include('<svg');",
+                  "  pm.expect(body.otpauth_uri).to.match(/^otpauth:\\/\\/totp\\/StackNerve:/);",
+                  "  pm.expect(body.recovery_codes).to.have.lengthOf(10);",
+                  "});",
+                  "pm.test('response is not cacheable', () => pm.expect(pm.response.headers.get('Cache-Control')).to.eql('no-store'));",
+                  "// Kept only in this run's collection variables (never in the exported file).",
+                  "pm.collectionVariables.set('orgAdminTotpSecret', body.secret);",
+                  "pm.collectionVariables.unset('totpLastStep_orgAdminTotpSecret');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "OA 3. Verify authenticator code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/enrollment/totp/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "enrollment",
+                "totp",
+                "verify"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\",\n  \"code\": \"{{totpCode}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// RFC 6238 TOTP (SHA-1, 6 digits, 30 s) from a Base32 secret held in a collection variable.",
+                  "// Waits for the next 30-second step when the current one was already used with this secret",
+                  "// (the server rejects replayed steps).",
+                  "async function totpCode(secretVar) {",
+                  "  const CryptoJS = require('crypto-js');",
+                  "  const raw = (pm.variables.get(secretVar) || '').replace(/[\\s=]/g, '').toUpperCase();",
+                  "  if (!raw) { throw new Error(secretVar + ' is empty'); }",
+                  "  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';",
+                  "  let bits = 0, value = 0; const bytes = [];",
+                  "  for (const c of raw) {",
+                  "    const i = alphabet.indexOf(c);",
+                  "    if (i < 0) { throw new Error(secretVar + ' is not Base32'); }",
+                  "    value = (value << 5) | i; bits += 5;",
+                  "    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 0xff); bits -= 8; }",
+                  "  }",
+                  "  const words = [];",
+                  "  bytes.forEach((b, i) => { words[i >>> 2] |= b << (24 - (i % 4) * 8); });",
+                  "  const key = CryptoJS.lib.WordArray.create(words, bytes.length);",
+                  "  const usedVar = 'totpLastStep_' + secretVar;",
+                  "  const used = Number(pm.collectionVariables.get(usedVar) || -1);",
+                  "  let step = Math.floor(Date.now() / 30000);",
+                  "  if (step <= used) {",
+                  "    const waitMs = (used + 1) * 30000 - Date.now() + 750;",
+                  "    console.log('waiting ' + Math.ceil(waitMs / 1000) + ' s for the next TOTP step');",
+                  "    await new Promise((resolve) => setTimeout(resolve, waitMs));",
+                  "    step = Math.floor(Date.now() / 30000);",
+                  "  }",
+                  "  const counter = CryptoJS.lib.WordArray.create([Math.floor(step / 4294967296), step >>> 0], 8);",
+                  "  const hex = CryptoJS.HmacSHA1(counter, key).toString();",
+                  "  const offset = parseInt(hex.slice(-1), 16);",
+                  "  const code = (parseInt(hex.substr(offset * 2, 8), 16) & 0x7fffffff) % 1000000;",
+                  "  pm.collectionVariables.set(usedVar, String(step));",
+                  "  return String(code).padStart(6, '0');",
+                  "}",
+                  "",
+                  "return (async () => {",
+                  "  pm.variables.set('totpCode', await totpCode('orgAdminTotpSecret'));",
+                  "})();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('next step is password', () => pm.expect(pm.response.json().next_step).to.eql('set_password'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "OA 4. Set permanent password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/enrollment/password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "enrollment",
+                "password"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\",\n  \"new_password\": \"{{newPassword}}\",\n  \"confirm_password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('account activated; sign in next', () => pm.expect(pm.response.json().next_step).to.eql('login'));",
+                  "pm.collectionVariables.unset('flowToken');"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4. Organization Admin",
+      "item": [
+        {
+          "name": "OA Sign in: password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{orgAdminUsername}}\",\n  \"password\": \"{{newPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('next step is TOTP', () => pm.expect(body.next_step).to.eql('totp'));",
+                  "pm.collectionVariables.set('flowToken', body.flow_token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "OA Sign in: TOTP",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/login/totp",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "login",
+                "totp"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"flow_token\": \"{{flowToken}}\",\n  \"code\": \"{{totpCode}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// RFC 6238 TOTP (SHA-1, 6 digits, 30 s) from a Base32 secret held in a collection variable.",
+                  "// Waits for the next 30-second step when the current one was already used with this secret",
+                  "// (the server rejects replayed steps).",
+                  "async function totpCode(secretVar) {",
+                  "  const CryptoJS = require('crypto-js');",
+                  "  const raw = (pm.variables.get(secretVar) || '').replace(/[\\s=]/g, '').toUpperCase();",
+                  "  if (!raw) { throw new Error(secretVar + ' is empty'); }",
+                  "  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';",
+                  "  let bits = 0, value = 0; const bytes = [];",
+                  "  for (const c of raw) {",
+                  "    const i = alphabet.indexOf(c);",
+                  "    if (i < 0) { throw new Error(secretVar + ' is not Base32'); }",
+                  "    value = (value << 5) | i; bits += 5;",
+                  "    if (bits >= 8) { bytes.push((value >>> (bits - 8)) & 0xff); bits -= 8; }",
+                  "  }",
+                  "  const words = [];",
+                  "  bytes.forEach((b, i) => { words[i >>> 2] |= b << (24 - (i % 4) * 8); });",
+                  "  const key = CryptoJS.lib.WordArray.create(words, bytes.length);",
+                  "  const usedVar = 'totpLastStep_' + secretVar;",
+                  "  const used = Number(pm.collectionVariables.get(usedVar) || -1);",
+                  "  let step = Math.floor(Date.now() / 30000);",
+                  "  if (step <= used) {",
+                  "    const waitMs = (used + 1) * 30000 - Date.now() + 750;",
+                  "    console.log('waiting ' + Math.ceil(waitMs / 1000) + ' s for the next TOTP step');",
+                  "    await new Promise((resolve) => setTimeout(resolve, waitMs));",
+                  "    step = Math.floor(Date.now() / 30000);",
+                  "  }",
+                  "  const counter = CryptoJS.lib.WordArray.create([Math.floor(step / 4294967296), step >>> 0], 8);",
+                  "  const hex = CryptoJS.HmacSHA1(counter, key).toString();",
+                  "  const offset = parseInt(hex.slice(-1), 16);",
+                  "  const code = (parseInt(hex.substr(offset * 2, 8), 16) & 0x7fffffff) % 1000000;",
+                  "  pm.collectionVariables.set(usedVar, String(step));",
+                  "  return String(code).padStart(6, '0');",
+                  "}",
+                  "",
+                  "return (async () => {",
+                  "  pm.variables.set('totpCode', await totpCode('orgAdminTotpSecret'));",
+                  "})();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('session issued with HttpOnly cookie and CSRF token', () => {",
+                  "  pm.expect(body.csrf_token).to.be.a('string');",
+                  "  const cookies = pm.response.headers.all().filter((h) => h.key.toLowerCase() === 'set-cookie').map((h) => h.value);",
+                  "  pm.expect(cookies.some((c) => /sn_session=/.test(c) && /HttpOnly/i.test(c) && /SameSite=Strict/i.test(c))).to.be.true;",
+                  "});",
+                  "pm.collectionVariables.set('csrfToken', body.csrf_token);",
+                  "pm.collectionVariables.unset('flowToken');"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Own organization",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('own organization', () => pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get('organizationId')));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Members",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create developer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"{{developerUsername}}\",\n  \"display_name\": \"Postman Developer\",\n  \"role\": \"DEVELOPER\",\n  \"initial_access\": \"enabled\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.collectionVariables.set('developerId', body.member.id);",
+                  "pm.test('one-time credential', () => pm.expect(body.credential.temporary_password).to.be.a('string'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get developer",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reissue developer temporary password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/temporary-password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "temporary-password"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Grant DATABASE_READ (organization scope)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/grants",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "grants"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"bundle\": \"DATABASE_READ\",\n  \"scope\": {\n    \"type\": \"organization\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 201', () => pm.response.to.have.status(201));",
+                  "",
+                  "pm.collectionVariables.set('grantId', pm.response.json().id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "List grants",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/grants",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "grants"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('one grant', () => pm.expect(pm.response.json().items).to.have.lengthOf(1));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Revoke grant",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/grants/{{grantId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "grants",
+                "{{grantId}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Replace IP allowlist",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/ip-allowlist",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "ip-allowlist"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"entries\": [\n    \"127.0.0.1/32\",\n    \"::1/128\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get IP allowlist",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/ip-allowlist",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "ip-allowlist"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('two entries', () => pm.expect(pm.response.json().entries).to.have.lengthOf(2));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Promote developer to Organization Admin",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/promote",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "promote"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('now an Organization Admin', () => pm.expect(pm.response.json().role).to.eql('ORGANIZATION_ADMIN'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Promote again -> 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/promote",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "promote"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 409', () => pm.response.to.have.status(409));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('member_not_eligible');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Suspend member",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/suspend",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "suspend"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('suspended', () => pm.expect(pm.response.json().status).to.eql('suspended'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reinstate member",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/reinstate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "reinstate"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Revoke member",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{developerId}}/revoke",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{developerId}}",
+                "revoke"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "pm.test('revoked', () => pm.expect(pm.response.json().status).to.eql('revoked'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Cannot suspend the last active admin -> 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/members/{{orgAdminId}}/suspend",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "members",
+                "{{orgAdminId}}",
+                "suspend"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 409', () => pm.response.to.have.status(409));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('last_organization_admin');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Organization audit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/audit/security-events?limit=50",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "audit",
+                "security-events?limit=50"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('own organization only, with labels', () => {",
+                  "  pm.expect(body.items.length).to.be.above(0);",
+                  "  body.items.forEach((e) => pm.expect(e.organization_id).to.eql(pm.collectionVariables.get('organizationId')));",
+                  "  const created = body.items.find((e) => e.action === 'user.created' && e.actor_username === pm.collectionVariables.get('orgAdminUsername'));",
+                  "  pm.expect(created).to.exist;",
+                  "});",
+                  "",
+                  "pm.test('events carry display labels, never secrets', () => {",
+                  "  for (const e of body.items) {",
+                  "    pm.expect(e).to.have.property('actor_username');",
+                  "    pm.expect(e).to.have.property('organization_slug');",
+                  "    const text = JSON.stringify(e).toLowerCase();",
+                  "    ['password', 'secret', 'token', 'recovery_code', 'sql'].forEach((w) => pm.expect(text).to.not.include('\"' + w));",
+                  "  }",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Organization database activity",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/organization/audit/database-activity?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "organization",
+                "audit",
+                "database-activity?limit=20"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Organization Admin cannot read platform audit -> 403",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/platform/audit/security-events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "platform",
+                "audit",
+                "security-events"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 403', () => pm.response.to.have.status(403));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('forbidden');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "5. Sessions",
+      "item": [
+        {
+          "name": "List own sessions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/sessions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "sessions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 200', () => pm.response.to.have.status(200));",
+                  "",
+                  "const body = pm.response.json();",
+                  "const current = body.items.find((s) => s.current);",
+                  "pm.test('current session listed', () => pm.expect(current).to.exist);",
+                  "pm.collectionVariables.set('sessionId', current.id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Revoke current session",
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "X-CSRF-Token",
+                "value": "{{csrfToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/sessions/{{sessionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "sessions",
+                "{{sessionId}}"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 204', () => pm.response.to.have.status(204));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Revoked session -> 401",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/auth/session",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "session"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status 401', () => pm.response.to.have.status(401));",
+                  "pm.test('RFC 9457 problem', () => {",
+                  "  pm.expect(pm.response.headers.get('Content-Type')).to.include('application/problem+json');",
+                  "  pm.expect(pm.response.json().code).to.eql('unauthenticated');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
